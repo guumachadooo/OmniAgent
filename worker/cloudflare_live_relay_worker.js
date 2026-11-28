@@ -38,6 +38,10 @@ const AGENT_RESULT_TTL_SECONDS = 600; // 10 min result TTL
 const BLOB_TTL_SECONDS = 1800; // 30 min chunked transfer TTL
 const SWARM_TTL_SECONDS = 24 * 3600; // 24h swarm task TTL
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB single-request payload ceiling
+const VAULT_MAX_BODY_BYTES = 64 * 1024; // 64 KB ceiling for encrypted secret vault
+const VAULT_RATE_WINDOW_SECONDS = 900; // 15 min anti-brute-force window
+const VAULT_MAX_FAILS_PER_WINDOW = 5; // max 5 failed auth attempts per 15 min
+const VAULT_KEY_NAME_RE = /^[A-Z0-9_]{2,64}$/;
 const MAX_HISTORY_ENTRIES = 10;
 const MAX_AGENT_QUEUE = 16;
 const MAX_BLOB_CHUNKS = 64;
@@ -119,6 +123,81 @@ function verifyOptionalAdminGate(request, env) {
   if (!expected) return true;
   const provided = (request.headers.get("X-Admin-Key") || "").trim();
   return provided.length > 0 && timingSafeEqualStr(provided, expected);
+}
+
+/**
+ * Extracts caller vault token from X-Vault-Token or Authorization: Bearer.
+ * @param {Request} request
+ * @returns {string}
+ */
+function extractVaultToken(request) {
+  const direct = (request.headers.get("X-Vault-Token") || "").trim();
+  if (direct) return direct;
+  const auth = (request.headers.get("Authorization") || "").trim();
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
+  }
+  return "";
+}
+
+/**
+ * Fail-closed constant-time verification for /v1/vault/* against Cloudflare secret VAULT_AUTH_HASH,
+ * with durable failed-attempt rate limiting (5 fails / 15 min).
+ * @param {Request} request
+ * @param {any} env
+ * @param {KvLike} store
+ * @returns {Promise<{ ok: boolean, status?: number, error?: string }>}
+ */
+async function verifyVaultAuth(request, env, store) {
+  const expectedHash =
+    env && typeof env.VAULT_AUTH_HASH === "string" ? env.VAULT_AUTH_HASH.trim().toLowerCase() : "";
+  if (!expectedHash || !HEX64_RE.test(expectedHash)) {
+    return {
+      ok: false,
+      status: 503,
+      error: "Cloudflare Vault is not initialized (VAULT_AUTH_HASH Worker secret missing).",
+    };
+  }
+
+  const failKey = "vault:v1:auth_fails";
+  let fails = 0;
+  try {
+    const rawFails = await store.get(failKey);
+    if (rawFails) {
+      const parsed = JSON.parse(rawFails);
+      fails = Number(parsed && parsed.count) || 0;
+    }
+  } catch (_err) {
+    fails = 0;
+  }
+  if (fails >= VAULT_MAX_FAILS_PER_WINDOW) {
+    return {
+      ok: false,
+      status: 429,
+      error: "Too many failed vault authentication attempts. Try again later.",
+    };
+  }
+
+  const token = extractVaultToken(request);
+  if (token.length < 16 || token.length > 512) {
+    await store.put(failKey, JSON.stringify({ count: fails + 1, updatedAtUtc: new Date().toISOString() }), {
+      expirationTtl: VAULT_RATE_WINDOW_SECONDS,
+    });
+    return { ok: false, status: 401, error: "Missing or invalid X-Vault-Token." };
+  }
+
+  const providedHash = await sha256Hex(`cavern-vault-auth-v1:${token}`);
+  if (!timingSafeEqualStr(providedHash, expectedHash)) {
+    await store.put(failKey, JSON.stringify({ count: fails + 1, updatedAtUtc: new Date().toISOString() }), {
+      expirationTtl: VAULT_RATE_WINDOW_SECONDS,
+    });
+    return { ok: false, status: 401, error: "Invalid vault token." };
+  }
+
+  if (fails > 0) {
+    await store.delete(failKey);
+  }
+  return { ok: true };
 }
 
 /**
@@ -338,9 +417,119 @@ class DoStorageKv {
  * @param {URL} url
  * @param {string} path
  * @param {KvLike} store
+ * @param {any} [env]
  * @returns {Promise<Response>}
  */
-async function handleRealtimeRoutes(request, url, path, store) {
+async function handleRealtimeRoutes(request, url, path, store, env) {
+  // ==================== V6.2 ENCRYPTED SINGLE-KEY SECRET VAULT (/v1/vault/*) ====================
+  if (path.startsWith("/v1/vault/")) {
+    const auth = await verifyVaultAuth(request, env, store);
+    if (!auth.ok) {
+      return jsonResp({ ok: false, error: auth.error }, auth.status || 401);
+    }
+
+    const vaultKey = "vault:v1:default";
+
+    if (request.method === "GET" && path === "/v1/vault/status") {
+      const raw = await store.get(vaultKey);
+      if (!raw) {
+        return jsonResp({
+          ok: true,
+          initialized: true,
+          hasVault: false,
+          keyNames: [],
+          updatedAtUtc: null,
+          version: 1,
+        });
+      }
+      const rec = JSON.parse(raw);
+      return jsonResp({
+        ok: true,
+        initialized: true,
+        hasVault: true,
+        keyNames: Array.isArray(rec.keyNames) ? rec.keyNames : [],
+        updatedAtUtc: rec.updatedAtUtc || null,
+        version: Number(rec.version) || 1,
+        sha256: rec.sha256 || "",
+      });
+    }
+
+    if (request.method === "POST" && path === "/v1/vault/put") {
+      const parsed = await readBoundedJson(request, VAULT_MAX_BODY_BYTES);
+      if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+      const d = parsed.data || {};
+      const envelope = d.envelope;
+      if (
+        !envelope ||
+        typeof envelope !== "object" ||
+        Number(envelope.v) !== 4 ||
+        typeof envelope.nonce !== "string" ||
+        typeof envelope.ct !== "string" ||
+        typeof envelope.tag !== "string"
+      ) {
+        return jsonResp(
+          { ok: false, error: "Invalid E2E vault envelope (expected v4 ciphertext object with nonce, ct, tag)." },
+          400
+        );
+      }
+      const rawKeyNames = Array.isArray(d.keyNames) ? d.keyNames : [];
+      const keyNames = rawKeyNames
+        .map((k) => String(k || "").trim())
+        .filter((k) => VAULT_KEY_NAME_RE.test(k))
+        .slice(0, 32);
+      const sha256Val =
+        typeof d.sha256 === "string" && HEX64_RE.test(d.sha256.trim().toLowerCase())
+          ? d.sha256.trim().toLowerCase()
+          : await sha256Hex(JSON.stringify(envelope));
+      const nowUtc = new Date().toISOString();
+      const record = {
+        version: 1,
+        updatedAtUtc: nowUtc,
+        keyNames,
+        sha256: sha256Val,
+        envelope: {
+          v: 4,
+          gz: Boolean(envelope.gz),
+          nonce: envelope.nonce,
+          ct: envelope.ct,
+          tag: envelope.tag,
+        },
+      };
+      const serialized = JSON.stringify(record);
+      await store.put(vaultKey, serialized);
+      return jsonResp({
+        ok: true,
+        updatedAtUtc: nowUtc,
+        keyNames,
+        sha256: sha256Val,
+        bytes: serialized.length,
+      });
+    }
+
+    if (request.method === "GET" && path === "/v1/vault/get") {
+      const raw = await store.get(vaultKey);
+      if (!raw) {
+        return jsonResp({ ok: false, error: "No encrypted vault stored yet." }, 404);
+      }
+      const rec = JSON.parse(raw);
+      return jsonResp({
+        ok: true,
+        version: Number(rec.version) || 1,
+        updatedAtUtc: rec.updatedAtUtc || null,
+        keyNames: Array.isArray(rec.keyNames) ? rec.keyNames : [],
+        sha256: rec.sha256 || "",
+        envelope: rec.envelope,
+      });
+    }
+
+    if (request.method === "DELETE" && path === "/v1/vault/delete") {
+      await store.delete(vaultKey);
+      return jsonResp({ ok: true, deleted: true });
+    }
+
+    return jsonResp({ ok: false, error: "Unknown vault endpoint." }, 404);
+  }
+
   // ==================== V4/V6 FULL-AGENT MULTI-CHANNEL RELAY (/v1/agent/*) ====================
   if (path.startsWith("/v1/agent/")) {
     const bucket = await resolveAgentBucket(request);
@@ -1162,7 +1351,7 @@ export class HubCoordinator {
   async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
-    return await handleRealtimeRoutes(request, url, path, this.kv);
+    return await handleRealtimeRoutes(request, url, path, this.kv, this.env);
   }
 }
 
@@ -1175,6 +1364,9 @@ export default {
   async fetch(request, env) {
     const hasDo = Boolean(env && env.HUB_DO && typeof env.HUB_DO.idFromName === "function");
     const hasKv = Boolean(env && env.RELAY_KV);
+    const vaultConfigured = Boolean(
+      env && typeof env.VAULT_AUTH_HASH === "string" && HEX64_RE.test(env.VAULT_AUTH_HASH.trim().toLowerCase())
+    );
 
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -1201,6 +1393,8 @@ export default {
         supportsSwarmBus: true,
         supportsHotExec: true,
         supportsPresenceHistory: true,
+        supportsVault: true,
+        vaultConfigured,
         presenceOnlineTtlSec: AGENT_PRESENCE_TTL_SECONDS,
         presenceHistoryTtlSec: AGENT_PRESENCE_HISTORY_TTL_SECONDS,
         cmdTtlSec: AGENT_CMD_TTL_SECONDS,
@@ -1377,6 +1571,6 @@ export default {
     if (!hasKv) {
       return jsonResp({ ok: false, error: "Neither HUB_DO nor RELAY_KV binding is configured on this Worker." }, 500);
     }
-    return await handleRealtimeRoutes(request, url, path, env.RELAY_KV);
+    return await handleRealtimeRoutes(request, url, path, env.RELAY_KV, env);
   },
 };

@@ -151,6 +151,17 @@ def _fetch_remote_head_and_tree(owner_repo: str, branch: str, tok: str) -> tuple
     return head_sha, base_tree_sha, gh_blobs
 
 
+def fetch_remote_tree(
+    owner_repo: str = "guumachadooo/Cavern",
+    branch: str = "master",
+    token: str = "",
+) -> tuple[str, dict[str, str]]:
+    """Return `(head_sha, {rel_posix: git_blob_sha1})` using authenticated GitHub API."""
+    tok = token or lcap.get_secret("GITHUB_TOKEN", aliases=("GH_TOKEN",))
+    head_sha, _, gh_blobs = _fetch_remote_head_and_tree(owner_repo, branch, tok)
+    return head_sha, {rel: meta[0] for rel, meta in gh_blobs.items()}
+
+
 def diff_workspace_against_github(
     repo_root: Path,
     owner_repo: str = "guumachadooo/Cavern",
@@ -551,5 +562,202 @@ def verify_github_parity(
             if is_exact
             else f"PARITY DRIFT vs {owner_repo}@{branch} ({diff['headSha'][:8]}): {len(modified)} modified, {len(local_only)} local-only, {len(remote_only)} remote-only."
         ),
+    }
+
+
+def _safe_resolve_under_root(root: Path, rel_posix: str) -> tuple[str, Path]:
+    """Validate rel_posix stays strictly inside root (blocks traversal and symlinks)."""
+    clean = str(rel_posix or "").replace("\\", "/").lstrip("/")
+    if not clean or clean.startswith("/") or ".." in Path(clean).parts:
+        raise ValueError(f"Unsafe relative path rejected: {rel_posix!r}")
+    target = (root / clean).resolve()
+    target.relative_to(root)  # raises ValueError if outside root
+    return clean, target
+
+
+def _download_single_blob(
+    owner_repo: str,
+    rel: str,
+    expected_sha: str,
+    tok: str,
+    *,
+    max_retries: int = 2,
+) -> bytes:
+    """Download a single Git blob via GitHub Git Data API (auth-safe, zero CDN lag) and verify git blob SHA-1."""
+    last_err = ""
+    for attempt in range(max_retries + 1):
+        try:
+            st, resp = _gh_request(
+                "GET",
+                f"/repos/{owner_repo}/git/blobs/{urllib.parse.quote(expected_sha)}",
+                tok,
+                timeout=45,
+            )
+            if st == 200 and isinstance(resp, dict) and resp.get("encoding") == "base64" and isinstance(resp.get("content"), str):
+                raw = base64.b64decode(resp["content"])
+                actual_sha = git_blob_sha1(raw)
+                if actual_sha != expected_sha:
+                    raise ValueError(f"Git blob SHA-1 mismatch on '{rel}': {actual_sha} != {expected_sha}")
+                return raw
+            last_err = f"HTTP {st}: {resp.get('message', resp) if isinstance(resp, dict) else resp}"
+            if st not in TRANSIENT_HTTP_CODES or attempt >= max_retries:
+                raise RuntimeError(f"Failed downloading blob for '{rel}' ({last_err})")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = str(exc)
+            if attempt >= max_retries:
+                raise RuntimeError(f"Failed downloading blob for '{rel}' ({last_err})") from exc
+        time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"Failed downloading blob for '{rel}' ({last_err})")
+
+
+def _prune_empty_parents(root: Path, start_dir: Path) -> None:
+    cur = start_dir
+    while cur != root and root in cur.parents:
+        try:
+            if any(cur.iterdir()):
+                break
+            cur.rmdir()
+            cur = cur.parent
+        except OSError:
+            break
+
+
+def pull_workspace_from_github(
+    repo_root: Path,
+    *,
+    owner_repo: str = "guumachadooo/Cavern",
+    branch: str = "master",
+    token: str = "",
+    files: list[str] | None = None,
+    sync_deletes: bool = False,
+    dry_run: bool = False,
+    max_workers: int = 8,
+    max_file_bytes: int = 2 * 1024 * 1024,
+    refresh_baseline: bool = True,
+) -> dict[str, Any]:
+    """Exact 1:1 mirror pull from GitHub into local workspace (zero phone dependency).
+
+    - Uses authenticated GitHub API (`GITHUB_TOKEN`, auto-hydrated via Cloudflare Vault).
+    - Downloads only files whose Git blob SHA-1 differs from local disk (in parallel).
+    - When `sync_deletes=True`, deletes stale/orphan local files absent on `owner_repo@branch`
+      and prunes empty parent directories, preventing AI Studio stale-account drift.
+    """
+    t0 = time.monotonic()
+    root = Path(repo_root).resolve()
+    tok = token or lcap.get_secret("GITHUB_TOKEN", aliases=("GH_TOKEN",))
+    target_paths = {p.replace("\\", "/").lstrip("/") for p in (files or []) if str(p or "").strip()}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_remote = pool.submit(_fetch_remote_head_and_tree, owner_repo, branch, tok)
+        f_local = pool.submit(_scan_local_git_blobs, root, None, max_file_bytes)
+        head_sha, _, gh_blobs = f_remote.result()
+        local_blobs = f_local.result()
+
+    to_download: list[tuple[str, str, str]] = []  # (rel, sha, mode)
+    already_synced = 0
+    for rel in sorted(gh_blobs.keys()):
+        if target_paths and rel not in target_paths:
+            continue
+        if not proto.should_include_workspace_path(rel):
+            continue
+        r_sha, r_mode = gh_blobs[rel]
+        if local_blobs.get(rel) == r_sha:
+            already_synced += 1
+            continue
+        to_download.append((rel, r_sha, r_mode))
+
+    to_delete: list[str] = []
+    if sync_deletes and not target_paths:
+        for rel in sorted(local_blobs.keys()):
+            if rel not in gh_blobs and proto.should_include_workspace_path(rel):
+                to_delete.append(rel)
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dryRun": True,
+            "via": "local_github_api" if tok else "public_github_api",
+            "ownerRepo": owner_repo,
+            "branch": branch,
+            "head": head_sha[:8],
+            "headFull": head_sha,
+            "syncDeletes": bool(sync_deletes),
+            "alreadySyncedCount": already_synced,
+            "wouldUpdateCount": len(to_download),
+            "wouldDeleteCount": len(to_delete),
+            "wouldUpdate": [r for r, _, _ in to_download],
+            "wouldDelete": to_delete,
+            "elapsedMs": int((time.monotonic() - t0) * 1000),
+        }
+
+    # Validate all paths strictly inside root BEFORE mutating anything on disk
+    download_targets: list[tuple[str, Path, str, str]] = []
+    for rel, r_sha, r_mode in to_download:
+        clean, full = _safe_resolve_under_root(root, rel)
+        download_targets.append((clean, full, r_sha, r_mode))
+
+    delete_targets: list[tuple[str, Path]] = []
+    for rel in to_delete:
+        clean, full = _safe_resolve_under_root(root, rel)
+        delete_targets.append((clean, full))
+
+    updated: list[str] = []
+    if download_targets:
+        workers = max(1, min(int(max_workers or 8), len(download_targets)))
+
+        def _fetch_and_write(item: tuple[str, Path, str, str]) -> str:
+            clean, full, r_sha, r_mode = item
+            raw = _download_single_blob(owner_repo, clean, r_sha, tok)
+            if len(raw) > max_file_bytes:
+                return ""
+            full.parent.mkdir(parents=True, exist_ok=True)
+            tmp = full.with_name(f".{full.name}.tmp.{os.getpid()}.{hash(clean) & 0xFFFF:04x}")
+            tmp.write_bytes(raw)
+            os.replace(tmp, full)
+            if r_mode == "100755":
+                try:
+                    os.chmod(full, 0o755)
+                except OSError:
+                    pass
+            return clean
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for res_rel in pool.map(_fetch_and_write, download_targets):
+                if res_rel:
+                    updated.append(res_rel)
+
+    deleted: list[str] = []
+    for clean, full in delete_targets:
+        if full.is_file() and not full.is_symlink():
+            full.unlink()
+            _prune_empty_parents(root, full.parent)
+            deleted.append(clean)
+
+    # Refresh local Flight Recorder baseline so live_sync_watcher adopts mirrored files cleanly
+    if refresh_baseline and (updated or deleted):
+        try:
+            import flight_recorder as fr
+
+            if fr.DEFAULT_LOCAL_DIR.is_dir() or (root / ".agents").is_dir():
+                fr.save_local_baseline(fr.DEFAULT_LOCAL_DIR, root)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "dryRun": False,
+        "via": "local_github_api" if tok else "public_github_api",
+        "source": f"github:{owner_repo}@{branch}",
+        "ownerRepo": owner_repo,
+        "branch": branch,
+        "head": head_sha[:8],
+        "headFull": head_sha,
+        "syncDeletes": bool(sync_deletes),
+        "alreadySyncedCount": already_synced,
+        "updatedCount": len(updated),
+        "deletedCount": len(deleted),
+        "updated": sorted(updated),
+        "deleted": sorted(deleted),
+        "elapsedMs": int((time.monotonic() - t0) * 1000),
     }
 

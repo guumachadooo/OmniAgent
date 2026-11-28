@@ -154,6 +154,55 @@ def auto_detect_account_id(token: str, non_interactive: bool = False) -> str:
     return str(accounts[int(choice)]["id"])
 
 
+def put_worker_secret(
+    token: str,
+    account_id: str,
+    script_name: str,
+    secret_name: str,
+    secret_value: str,
+) -> dict[str, Any]:
+    """Upload/update an encrypted secret_text binding on the Cloudflare Worker (never logged)."""
+    clean_name = (secret_name or "").strip()
+    clean_val = (secret_value or "").strip()
+    if not clean_name or not clean_val:
+        raise ValueError("secret_name and secret_value are required.")
+    url = f"{CF_API_BASE}/accounts/{account_id}/workers/scripts/{urllib.parse.quote(script_name)}/secrets"
+    body = json.dumps(
+        {"name": clean_name, "text": clean_val, "type": "secret_text"},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    res = _cf_json_request("PUT", url, token, body=body, content_type="application/json")
+    if not res.get("success"):
+        raise RuntimeError(f"Failed setting Worker secret '{clean_name}': {res.get('errors')}")
+    return {"ok": True, "secretName": clean_name, "scriptName": script_name}
+
+
+def discover_worker_url(
+    token: str,
+    *,
+    account_id: str = "",
+    script_name: str = "",
+    prefer_profile: bool = True,
+) -> tuple[str, str, str]:
+    """Resolve `(relay_url, account_id, script_name)` from bridge_profile.json or Cloudflare Workers API."""
+    profile_url = load_profile_relay_url() if prefer_profile else ""
+    inferred_name = (script_name or "").strip() or infer_worker_name_from_url(profile_url) or "cavernize-diag-relay"
+    acc_id = (account_id or "").strip()
+    if profile_url and not acc_id:
+        return profile_url.rstrip("/"), "", inferred_name
+
+    if not acc_id:
+        acc_id = auto_detect_account_id(token, non_interactive=True)
+    if profile_url:
+        return profile_url.rstrip("/"), acc_id, inferred_name
+
+    sub_res = _cf_json_request("GET", f"{CF_API_BASE}/accounts/{acc_id}/workers/subdomain", token)
+    subdomain = str(((sub_res.get("result") or {}) if isinstance(sub_res, dict) else {}).get("subdomain") or "").strip()
+    if not subdomain:
+        raise RuntimeError(f"Could not discover Cloudflare workers.dev subdomain: {sub_res.get('errors')}")
+    return f"https://{inferred_name}.{subdomain}.workers.dev", acc_id, inferred_name
+
+
 def _err_text(res: dict[str, Any]) -> str:
     return json.dumps(res.get("errors") or res, ensure_ascii=False).lower()
 

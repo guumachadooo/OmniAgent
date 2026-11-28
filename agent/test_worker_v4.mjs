@@ -33,7 +33,7 @@ function makeMockKv() {
   };
 }
 
-function makeMockDoNamespace() {
+function makeMockDoNamespace(doEnv = {}) {
   const instances = new Map();
   return {
     idFromName(name) {
@@ -55,7 +55,7 @@ function makeMockDoNamespace() {
             },
           },
         };
-        instances.set(id, new HubCoordinator(state, {}));
+        instances.set(id, new HubCoordinator(state, doEnv));
       }
       return instances.get(id);
     },
@@ -80,7 +80,7 @@ async function req(env, method, path, headers = {}, body = null) {
     init.body = JSON.stringify(body);
   }
   const r = await worker.fetch(new Request(`https://relay.example.workers.dev${path}`, init), env);
-  return { status: r.status, json: await r.json() };
+  return { status: r.status, headers: r.headers, json: await r.json() };
 }
 
 test("Worker v6 health reports Hybrid Durable Objects & KV fallback modes accurately", async () => {
@@ -372,5 +372,65 @@ test("Worker v6.1 preserves 7-day presence history with ageSeconds, standbyReach
   assert.ok(old.json.ageSeconds >= 7195);
   assert.equal(old.json.presence.device, "Samsung SM-S938B");
 });
+
+test("Worker v6.2 /v1/vault/* enforces fail-closed 503, E2E ciphertext storage in DO (0 KV writes), no wildcard CORS & 429 lockout", async () => {
+  const cfToken = "cf_test_token_1234567890abcdef";
+  const authHash = sha256(`cavern-vault-auth-v1:${cfToken}`);
+
+  // 1. Fail-closed 503 when VAULT_AUTH_HASH secret is missing
+  const unconfiguredEnv = { RELAY_KV: makeMockKv(), HUB_DO: makeMockDoNamespace({}) };
+  const hUnconf = await req(unconfiguredEnv, "GET", "/health");
+  assert.equal(hUnconf.json.supportsVault, true);
+  assert.equal(hUnconf.json.vaultConfigured, false);
+  const st503 = await req(unconfiguredEnv, "GET", "/v1/vault/status", { "X-Vault-Token": cfToken });
+  assert.equal(st503.status, 503);
+
+  // 2. Configured DO vault lifecycle (0 KV writes)
+  const kv = makeMockKv();
+  const doEnv = { VAULT_AUTH_HASH: authHash };
+  const env = { RELAY_KV: kv, HUB_DO: makeMockDoNamespace(doEnv), VAULT_AUTH_HASH: authHash };
+  const hConf = await req(env, "GET", "/health");
+  assert.equal(hConf.json.vaultConfigured, true);
+
+  const authHeaders = { "X-Vault-Token": cfToken };
+  const st0 = await req(env, "GET", "/v1/vault/status", authHeaders);
+  assert.equal(st0.status, 200);
+  assert.equal(st0.json.hasVault, false);
+  assert.equal(st0.headers.get("Cache-Control"), "no-store");
+  assert.equal(st0.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(st0.headers.get("Access-Control-Allow-Origin"), null);
+
+  // Reject invalid envelope
+  const badEnv = await req(env, "POST", "/v1/vault/put", authHeaders, { envelope: { v: 1 } });
+  assert.equal(badEnv.status, 400);
+
+  // Store valid v4 E2E ciphertext
+  const putRes = await req(env, "POST", "/v1/vault/put", authHeaders, {
+    keyNames: ["GITHUB_TOKEN", "CAVERN_BRIDGE_PAIR_SECRET", "bad-key-ignored"],
+    envelope: { v: 4, gz: true, nonce: "AAAA", ct: "BBBB", tag: "CCCC" },
+  });
+  assert.equal(putRes.status, 200);
+  assert.deepEqual(putRes.json.keyNames, ["GITHUB_TOKEN", "CAVERN_BRIDGE_PAIR_SECRET"]);
+  assert.equal(kv.putCount, 0);
+
+  // Read back ciphertext via Authorization: Bearer
+  const getRes = await req(env, "GET", "/v1/vault/get", { Authorization: `Bearer ${cfToken}` });
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.json.envelope.ct, "BBBB");
+  assert.deepEqual(getRes.json.keyNames, ["GITHUB_TOKEN", "CAVERN_BRIDGE_PAIR_SECRET"]);
+
+  // Delete vault -> subsequent GET returns 404
+  assert.equal((await req(env, "DELETE", "/v1/vault/delete", authHeaders)).status, 200);
+  assert.equal((await req(env, "GET", "/v1/vault/get", authHeaders)).status, 404);
+
+  // 3. Anti-brute-force rate limit: 5 wrong tokens -> 401, 6th -> 429
+  for (let i = 0; i < 5; i++) {
+    const fail = await req(env, "GET", "/v1/vault/get", { "X-Vault-Token": `wrong_token_attempt_${i}_0000` });
+    assert.equal(fail.status, 401);
+  }
+  const locked = await req(env, "GET", "/v1/vault/get", authHeaders);
+  assert.equal(locked.status, 429);
+});
+
 
 

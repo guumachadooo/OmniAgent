@@ -569,49 +569,24 @@ def cmd_push_workspace(args: argparse.Namespace) -> int:
 
 def cmd_pull_workspace(args: argparse.Namespace) -> int:
     repo_root = Path(args.workspace or REPO_ROOT).resolve()
-    if args.from_github:
-        # Direct GitHub API pull (works even if phone is offline!)
-        owner_repo = args.from_github.strip()
-        branch = args.branch
-        headers = {"User-Agent": proto.USER_AGENT, "Accept": "application/vnd.github+json"}
-        st, tree_resp = proto.http_json(
-            "GET",
-            f"https://api.github.com/repos/{owner_repo}/git/trees/{urllib.parse.quote(branch)}?recursive=1",
-            headers,
-            timeout=45,
+    sync_deletes = bool(getattr(args, "sync_deletes", False) or getattr(args, "mirror", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    from_gh = (getattr(args, "from_github", "") or "").strip()
+    if getattr(args, "mirror", False) and not from_gh:
+        from_gh = "guumachadooo/Cavern"
+
+    if from_gh:
+        # Direct authenticated GitHub API 1:1 pull/mirror (ZERO phone/Termux dependency!)
+        res = ghdirect.pull_workspace_from_github(
+            repo_root,
+            owner_repo=from_gh,
+            branch=args.branch,
+            files=list(args.files or []) or None,
+            sync_deletes=sync_deletes,
+            dry_run=dry_run,
         )
-        if st != 200 or "tree" not in tree_resp:
-            print(json.dumps({"ok": False, "http": st, "error": tree_resp}, indent=2))
-            return 1
-        local_manifest = proto.build_workspace_manifest(repo_root)
-        updated: list[str] = []
-        target_paths = set(args.files or [])
-        for node in tree_resp["tree"]:
-            if node.get("type") != "blob":
-                continue
-            rel = str(node.get("path") or "")
-            if target_paths and rel not in target_paths:
-                continue
-            if not proto.should_include_workspace_path(rel):
-                continue
-            if int(node.get("size") or 0) > 2 * 1024 * 1024:
-                continue
-            # Compare git blob sha1 against local file quickly before downloading
-            full = repo_root / rel
-            if full.is_file():
-                raw_local = full.read_bytes()
-                git_sha1 = hashlib.sha1(f"blob {len(raw_local)}\0".encode("ascii") + raw_local).hexdigest()
-                if git_sha1 == node.get("sha"):
-                    continue
-            raw_url = f"https://raw.githubusercontent.com/{owner_repo}/{urllib.parse.quote(branch)}/{urllib.parse.quote(rel)}"
-            req = urllib.request.Request(raw_url, headers={"User-Agent": proto.USER_AGENT})
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = resp.read()
-            full.parent.mkdir(parents=True, exist_ok=True)
-            full.write_bytes(data)
-            updated.append(rel)
-        print(json.dumps({"ok": True, "source": f"github:{owner_repo}@{branch}", "updatedCount": len(updated), "updated": updated}, indent=2))
-        return 0
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
 
     relay, secret, admin = _resolve_auth(args, allow_knock=True)
     channel = pick_channel(relay, secret, args.channel, admin)
@@ -631,17 +606,82 @@ def cmd_pull_workspace(args: argparse.Namespace) -> int:
             lmeta = local_manifest.get(rel)
             if not lmeta or lmeta.get("sha256") != rmeta.get("sha256"):
                 to_fetch.append(rel)
-    if not to_fetch:
+    to_delete: list[str] = []
+    if sync_deletes and not args.files:
+        to_delete = sorted(rel for rel in local_manifest.keys() if rel not in remote_manifest)
+
+    if dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dryRun": True,
+                    "source": f"channel:{channel}",
+                    "head": m_res.get("head"),
+                    "wouldUpdate": to_fetch,
+                    "wouldDelete": to_delete,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not to_fetch and not to_delete:
         print(json.dumps({"ok": True, "message": "AI Studio workspace already in sync with phone repo (0 files)."}, indent=2))
         return 0
-    exp_res = send_agent_command(relay, secret, "file_export_bundle", {"repo": args.repo or "", "paths": to_fetch}, channel=channel, admin_key=admin, timeout_sec=120)
-    if not exp_res.get("ok"):
-        print(json.dumps(exp_res, indent=2))
-        return 1
-    bundle = proto.download_encrypted_blob(relay, secret, exp_res["blobId"], admin_key=admin)
-    applied = proto.apply_delta_bundle(repo_root, bundle, allow_delete=False)
+
+    applied = {"written": [], "deleted": []}
+    if to_fetch:
+        exp_res = send_agent_command(relay, secret, "file_export_bundle", {"repo": args.repo or "", "paths": to_fetch}, channel=channel, admin_key=admin, timeout_sec=120)
+        if not exp_res.get("ok"):
+            print(json.dumps(exp_res, indent=2))
+            return 1
+        bundle = proto.download_encrypted_blob(relay, secret, exp_res["blobId"], admin_key=admin)
+        applied = proto.apply_delta_bundle(repo_root, bundle, allow_delete=sync_deletes)
+    if sync_deletes and to_delete:
+        for rel in to_delete:
+            clean, full = ghdirect._safe_resolve_under_root(repo_root, rel)
+            if full.is_file() and not full.is_symlink():
+                full.unlink()
+                ghdirect._prune_empty_parents(repo_root, full.parent)
+                applied["deleted"].append(clean)
     print(json.dumps({"ok": True, "source": f"channel:{channel}", "head": m_res.get("head"), "applied": applied}, indent=2))
     return 0
+
+
+def cmd_vault(args: argparse.Namespace) -> int:
+    action = args.vault_action
+    relay_arg = (args.url or "").strip()
+    admin_arg = (args.admin_key or "").strip()
+    if action == "push":
+        res = lcap.push_cloudflare_vault(
+            relay_url=relay_arg,
+            account_id=(args.account_id or "").strip(),
+            worker_name=(args.worker_name or "").strip(),
+            admin_key=admin_arg,
+            set_worker_auth_secret=not bool(args.no_set_secret),
+        )
+    elif action == "pull":
+        res = lcap.pull_cloudflare_vault(
+            relay_url=relay_arg,
+            admin_key=admin_arg,
+        )
+    elif action == "status":
+        res = lcap.get_cloudflare_vault_status(
+            relay_url=relay_arg,
+            admin_key=admin_arg,
+        )
+    elif action == "delete":
+        res = lcap.delete_cloudflare_vault(
+            relay_url=relay_arg,
+            admin_key=admin_arg,
+        )
+    else:
+        res = {"ok": False, "error": f"Unknown vault action: {action}"}
+
+    if not bool(getattr(args, "quiet", False)):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
 
 
 def build_cavernize_cmd_payload(
@@ -1270,11 +1310,21 @@ def main() -> int:
     p_push.add_argument("--files", nargs="*")
     p_push.add_argument("--delete", nargs="*")
 
-    p_pull = sub.add_parser("pull-workspace", help="2-way pull from GitHub or phone repo into AI Studio workspace")
+    p_pull = sub.add_parser("pull-workspace", help="1:1 exact mirror pull from GitHub (zero phone dep) or phone repo into AI Studio workspace")
     p_pull.add_argument("--workspace", default=str(REPO_ROOT))
     p_pull.add_argument("--from-github", default="", help="Pull directly from GitHub owner/repo (e.g. guumachadooo/Cavern)")
     p_pull.add_argument("--branch", default="master")
+    p_pull.add_argument("--sync-deletes", action="store_true", help="Delete local orphan files that no longer exist on target branch")
+    p_pull.add_argument("--mirror", action="store_true", help="Shorthand for exact 1:1 GitHub mirror (--from-github guumachadooo/Cavern --sync-deletes)")
+    p_pull.add_argument("--dry-run", action="store_true", help="Preview updates & orphan deletions without writing to disk")
     p_pull.add_argument("--files", nargs="*")
+
+    p_vt = sub.add_parser("vault", help="Unified Single-Key Cloudflare Encrypted Secret Vault (unlock all tokens with ONLY CLOUDFLARE_API_TOKEN)")
+    p_vt.add_argument("vault_action", choices=("push", "pull", "status", "delete"))
+    p_vt.add_argument("--account-id", default="", help="Optional Cloudflare Account ID (auto-detected if omitted)")
+    p_vt.add_argument("--worker-name", default="", help="Optional Cloudflare Worker name (auto-detected if omitted)")
+    p_vt.add_argument("--no-set-secret", action="store_true", help="Skip updating VAULT_AUTH_HASH Worker secret during push")
+    p_vt.add_argument("--quiet", action="store_true", help="Suppress JSON output (for silent boot hydration)")
 
     p_apk = sub.add_parser("install-apk", help="Download & install APK on phone via ADB/Shizuku/Android installer")
     p_apk.add_argument("--apk-url", required=True)
@@ -1492,6 +1542,8 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.action == "connect":
         return cmd_connect(args)
+    if args.action == "vault":
+        return cmd_vault(args)
     if args.action == "pull-workspace":
         return cmd_pull_workspace(args)
     if args.action == "push-workspace":

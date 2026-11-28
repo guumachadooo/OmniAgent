@@ -323,6 +323,67 @@ def sign_hot_exec(
     return dll_sha, sig
 
 
+# ==================== UNIFIED CLOUDFLARE SINGLE-KEY VAULT CRYPTO ====================
+
+VAULT_ENVELOPE_CTX = "vault:v1:default"
+VAULT_KEY_NAME_RE = re.compile(r"^[A-Z0-9_]{2,64}$")
+
+
+def compute_vault_auth_hash(cf_api_token: str) -> str:
+    """Compute SHA-256 auth hash matching Worker env.VAULT_AUTH_HASH (never reveals raw token)."""
+    tok = (cf_api_token or "").strip()
+    if len(tok) < 16:
+        raise ValueError("Cloudflare API token must be at least 16 characters.")
+    return hashlib.sha256(f"cavern-vault-auth-v1:{tok}".encode("utf-8")).hexdigest()
+
+
+def derive_vault_enc_key_hex(cf_api_token: str) -> str:
+    """Derive domain-separated 256-bit symmetric key for client-side E2E vault encryption."""
+    tok = (cf_api_token or "").strip()
+    if len(tok) < 16:
+        raise ValueError("Cloudflare API token must be at least 16 characters.")
+    return hmac.new(b"cavern-vault-enc-key-v1", tok.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def encrypt_vault_secrets(
+    cf_api_token: str,
+    secrets_map: dict[str, str],
+    *,
+    context_id: str = VAULT_ENVELOPE_CTX,
+) -> dict[str, Any]:
+    """Client-side E2E encrypt-then-MAC a dict of secret key/value pairs using cf_api_token."""
+    clean: dict[str, str] = {}
+    for k, v in (secrets_map or {}).items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if ks and vs and VAULT_KEY_NAME_RE.fullmatch(ks):
+            clean[ks] = vs
+    if not clean:
+        raise ValueError("Cannot encrypt an empty secrets map.")
+    sym_hex = derive_vault_enc_key_hex(cf_api_token)
+    return encrypt_envelope(sym_hex, context_id, {"schema": 1, "secrets": clean})
+
+
+def decrypt_vault_secrets(
+    cf_api_token: str,
+    envelope: dict[str, Any],
+    *,
+    context_id: str = VAULT_ENVELOPE_CTX,
+) -> dict[str, str]:
+    """Verify HMAC tag and decrypt a Cloudflare Vault E2E envelope back to {KEY: VALUE}."""
+    sym_hex = derive_vault_enc_key_hex(cf_api_token)
+    payload = decrypt_envelope(sym_hex, context_id, envelope)
+    if not isinstance(payload, dict) or not isinstance(payload.get("secrets"), dict):
+        raise ValueError("Decrypted vault payload is malformed.")
+    out: dict[str, str] = {}
+    for k, v in payload["secrets"].items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if ks and vs and VAULT_KEY_NAME_RE.fullmatch(ks):
+            out[ks] = vs
+    return out
+
+
 def http_json(
     method: str,
     url: str,

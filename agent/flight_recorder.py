@@ -2131,9 +2131,14 @@ def render_resume_packet(data: dict[str, Any], *, compact: bool = False) -> str:
 
     if data.get("autoRestored"):
         ar = data["autoRestored"]
-        lines.append(
-            f"AUTO_RESTORE|ok={bool(ar.get('ok'))}|src={ar.get('bundleSource', '?')}|written={len(((ar.get('applied') or {}).get('written')) or [])}"
-        )
+        if ar.get("mirrorFromGithub"):
+            lines.append(
+                f"AUTO_MIRROR|ok={bool(ar.get('ok'))}|head={ar.get('head', '?')}|updated={ar.get('updatedCount', 0)}|deleted_orphans={ar.get('deletedCount', 0)}"
+            )
+        else:
+            lines.append(
+                f"AUTO_RESTORE|ok={bool(ar.get('ok'))}|src={ar.get('bundleSource', '?')}|written={len(((ar.get('applied') or {}).get('written')) or [])}"
+            )
 
     td_paths = data.get("termuxUncommittedDiffs") or []
     if td_paths:
@@ -2143,7 +2148,8 @@ def render_resume_packet(data: dict[str, Any], *, compact: bool = False) -> str:
     if gh_dirty.get("changed") or gh_dirty.get("deleted"):
         ch = list(gh_dirty.get("changed") or [])
         dl = list(gh_dirty.get("deleted") or [])
-        lines.append(f"LOCAL_DIRTY|changed={len(ch)}|deleted={len(dl)}|files={','.join((ch + dl)[:10])}")
+        tag = "STALE_WORKSPACE" if data.get("staleBehindGithub") else "LOCAL_DIRTY"
+        lines.append(f"{tag}|head={str(gh_dirty.get('headSha') or '')[:8]}|changed_or_orphan={len(ch)}|missing_from_master={len(dl)}|files={','.join((ch + dl)[:10])}")
 
     ho = data.get("handoff") or {}
     if ho.get("next") and ho.get("next") != cp.get("nextStep"):
@@ -2168,6 +2174,7 @@ def resume_session(
     local_dir: Path,
     use_remote: bool = True,
     auto_restore: bool = False,
+    sync_github: bool = False,
     skip_github: bool = False,
     skip_termux_diff: bool = False,
     url_arg: str = "",
@@ -2187,8 +2194,12 @@ def resume_session(
             tok = lcap.get_secret("GITHUB_TOKEN", aliases=("GH_TOKEN",))
             if not tok:
                 return {}
-            diff = ghdirect.diff_workspace_against_github(workspace, token=tok, sync_deletes=False)
-            return {"changed": diff.get("changed") or [], "deleted": diff.get("deleted") or [], "headSha": diff.get("headSha", "")}
+            diff = ghdirect.diff_workspace_against_github(workspace, token=tok, sync_deletes=True)
+            return {
+                "changed": diff.get("changed") or [],
+                "deleted": diff.get("deleted") or [],
+                "headSha": diff.get("headSha", ""),
+            }
         except Exception as exc:
             return {"error": str(exc)[:120]}
 
@@ -2225,6 +2236,17 @@ def resume_session(
     cp = rec.get("checkpoint") or {}
     rb = rec.get("rollback") or {}
     tier = rec.get("freshestTier") or ""
+    tiers_map = rec.get("tiers") or {}
+    has_local_tier = "local" in tiers_map
+    has_gh_drift = bool(gh_dirty.get("changed") or gh_dirty.get("deleted"))
+    # Detect switching into an older AI Studio account whose container files lag behind GitHub master
+    # (Cloudflare Hub shows the latest session already closed/shipped, while this container has no newer local edits).
+    stale_behind_github = bool(
+        has_gh_drift
+        and cp
+        and cp.get("status") == "closed"
+        and (not has_local_tier or tier != "local")
+    )
 
     # Identify Termux uncommitted files that differ from current workspace disk
     termux_uncommitted_diffs: list[str] = []
@@ -2263,6 +2285,19 @@ def resume_session(
             if auto_restored.get("ok"):
                 verdict = "RESTORED_AND_READY"
                 action = "READY_TO_RESUME"
+    elif stale_behind_github or (sync_github and has_gh_drift):
+        verdict = "STALE_ACCOUNT_BEHIND_GITHUB"
+        action = "python3 -B .agents/scripts/omni_agent.py pull-workspace --mirror"
+        if auto_restore or sync_github:
+            import github_direct as ghdirect
+
+            mir = ghdirect.pull_workspace_from_github(workspace, sync_deletes=True)
+            auto_restored = {"mirrorFromGithub": True, **mir}
+            if mir.get("ok"):
+                verdict = "MIRRORED_FROM_GITHUB"
+                action = "READY_TO_RESUME"
+                gh_dirty = {"changed": [], "deleted": [], "headSha": mir.get("headFull", "")}
+                stale_behind_github = False
     elif termux_uncommitted_diffs and (not cp or cp.get("status") != "closed"):
         verdict = "ROLLBACK_TERMUX"
         action = "python3 -B .agents/scripts/flight_recorder.py restore --source termux-repo"
@@ -2279,7 +2314,7 @@ def resume_session(
             if auto_restored.get("ok"):
                 verdict = "RESTORED_AND_READY"
                 action = "READY_TO_RESUME"
-    elif gh_dirty.get("changed") or gh_dirty.get("deleted"):
+    elif has_gh_drift:
         verdict = "DIRTY_LOCAL"
         action = "READY_TO_RESUME"
 
@@ -2288,10 +2323,11 @@ def resume_session(
         "verdict": verdict,
         "found": bool(rec.get("found")),
         "freshestTier": tier,
-        "tiers": rec.get("tiers") or {},
+        "tiers": tiers_map,
         "termuxOnline": rec.get("termuxOnline"),
         "checkpoint": cp,
         "rollback": rb,
+        "staleBehindGithub": stale_behind_github,
         "autoRestored": auto_restored,
         "termuxUncommittedDiffs": termux_uncommitted_diffs,
         "localDirtyVsGithub": gh_dirty,
@@ -2538,8 +2574,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pin.add_argument("-b", "--background", action="store_true", help="Write local (<10ms) and flush remote in background")
     p_pin.add_argument("--json", action="store_true", help="Output full JSON instead of 1-line compact summary")
 
-    p_rsm = sub.add_parser("resume", help="1-shot parallel instant resume packet (<=2.5s, <=35 lines, optional --auto-restore)")
-    p_rsm.add_argument("--auto-restore", action="store_true", help="Immediately restore rolled-back files if rollback is detected")
+    p_rsm = sub.add_parser("resume", help="1-shot parallel instant resume packet (<=2.5s, <=35 lines, optional --auto-restore/--sync-github)")
+    p_rsm.add_argument("--auto-restore", action="store_true", help="Immediately restore rolled-back edits OR 1:1 mirror stale account from GitHub master")
+    p_rsm.add_argument("--sync-github", action="store_true", help="Force exact 1:1 mirror pull from GitHub master (including orphan deletions)")
     p_rsm.add_argument("--compact", action="store_true", help="Emit single-line RESUME| summary (for host-boot)")
     p_rsm.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_rsm.add_argument("--skip-github", action="store_true", help="Skip GitHub HEAD diff probe")
@@ -2651,6 +2688,7 @@ def main(argv: list[str] | None = None) -> int:
             local_dir=local_dir,
             use_remote=use_remote,
             auto_restore=bool(args.auto_restore),
+            sync_github=bool(args.sync_github),
             skip_github=bool(args.skip_github),
             skip_termux_diff=bool(args.skip_termux_diff),
             url_arg=args.url,

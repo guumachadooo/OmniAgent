@@ -1691,6 +1691,187 @@ class OmniAgentProtocolTests(unittest.TestCase):
         self.assertIn("shipTimingsMs", parsed)
         self.assertEqual(parsed["head"], "abcd1234")
 
+    def test_cloudflare_vault_e2e_crypto_and_single_key_auto_hydration(self) -> None:
+        import os
+        from unittest import mock
+        import local_capabilities as lcap
+
+        cf_tok = "cf_live_master_token_1234567890abcd"
+        auth_hash = proto.compute_vault_auth_hash(cf_tok)
+        enc_key = proto.derive_vault_enc_key_hex(cf_tok)
+        self.assertEqual(len(auth_hash), 64)
+        self.assertEqual(len(enc_key), 64)
+        self.assertNotEqual(auth_hash, enc_key)
+
+        secret_map = {
+            "GITHUB_TOKEN": "ghp_secret_abc123",
+            "CAVERN_BRIDGE_PAIR_SECRET": "ab" * 32,
+            "CAVERN_RELAY_URL": "https://relay.example.workers.dev",
+        }
+        env = proto.encrypt_vault_secrets(cf_tok, secret_map)
+        self.assertNotIn("ghp_secret_abc123", json.dumps(env))
+        self.assertEqual(proto.decrypt_vault_secrets(cf_tok, env), secret_map)
+
+        # Wrong token or tampered ciphertext MUST fail HMAC verification
+        with self.assertRaises(ValueError):
+            proto.decrypt_vault_secrets("cf_wrong_master_token_1234567890abcd", env)
+        tampered = dict(env, ct=env["ct"][:-4] + ("AAAA" if not env["ct"].endswith("AAAA") else "BBBB"))
+        with self.assertRaises(ValueError):
+            proto.decrypt_vault_secrets(cf_tok, tampered)
+
+        # Test single-key auto-hydration from mocked Cloudflare Vault into isolated 0600 runtime_file
+        with tempfile.TemporaryDirectory() as td:
+            rt_file = Path(td) / "rt_env.json"
+            rt_file.write_text(json.dumps({"CLOUDFLARE_API_TOKEN": cf_tok}), encoding="utf-8")
+
+            def _fake_http(method: str, url: str, headers: dict, body_obj=None, timeout: int = 10):
+                self.assertEqual(method, "GET")
+                self.assertTrue(url.endswith("/v1/vault/get"))
+                self.assertEqual(headers.get("X-Vault-Token"), cf_tok)
+                return 200, {"ok": True, "updatedAtUtc": "2026-11-28T12:00:00Z", "envelope": env}
+
+            lcap._VAULT_PULL_ATTEMPTED = False
+            with mock.patch.object(proto, "http_json", side_effect=_fake_http), \
+                 mock.patch.object(lcap, "_resolve_relay_for_vault", return_value=("https://relay.example.workers.dev", "", "relay")), \
+                 mock.patch.dict("os.environ", {}, clear=False):
+                # Temporarily ensure env vars aren't shadowing isolated test keys
+                env_backup = {k: os.environ.pop(k, None) for k in ("GITHUB_TOKEN", "GH_TOKEN", "CAVERN_BRIDGE_PAIR_SECRET", "CAVERN_RELAY_URL", "CLOUDFLARE_API_TOKEN")}
+                try:
+                    val, src = lcap.resolve_secret_with_source(
+                        "GITHUB_TOKEN",
+                        runtime_file=rt_file,
+                        vault_path=Path(td) / "no_vault.json",
+                        allow_proc_scan=False,
+                        allow_vault_pull=True,
+                    )
+                    self.assertEqual(val, "ghp_secret_abc123")
+                    self.assertEqual(src, "cloudflare_vault:GITHUB_TOKEN")
+                    # Subsequent reads come straight from hydrated runtime_file without extra HTTP calls!
+                    pair_val, pair_src = lcap.resolve_secret_with_source(
+                        "CAVERN_BRIDGE_PAIR_SECRET",
+                        runtime_file=rt_file,
+                        vault_path=Path(td) / "no_vault.json",
+                        allow_proc_scan=False,
+                        allow_vault_pull=True,
+                    )
+                    self.assertEqual(pair_val, "ab" * 32)
+                    self.assertEqual(pair_src, "runtime_file:CAVERN_BRIDGE_PAIR_SECRET")
+                finally:
+                    lcap._VAULT_PULL_ATTEMPTED = False
+                    for k, v in env_backup.items():
+                        if v is not None:
+                            os.environ[k] = v
+
+    def test_pull_workspace_from_github_mirror_sync_deletes_and_path_traversal_guard(self) -> None:
+        import base64
+        from unittest import mock
+        import github_direct as ghdirect
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "src").mkdir()
+            (ws / "src" / "keep.cs").write_text("// same\n", encoding="utf-8")
+            (ws / "src" / "stale.cs").write_text("// old version\n", encoding="utf-8")
+            (ws / "legacy" / "orphan.cs").mkdir(parents=True)
+            (ws / "legacy" / "orphan.cs").rmdir()
+            (ws / "legacy" / "orphan.cs").write_text("// deleted on master\n", encoding="utf-8")
+
+            keep_bytes = b"// same\n"
+            new_stale_bytes = b"// updated from master\n"
+            brand_new_bytes = b"#!/bin/sh\necho hi\n"
+
+            remote_blobs = {
+                "src/keep.cs": (ghdirect.git_blob_sha1(keep_bytes), "100644"),
+                "src/stale.cs": (ghdirect.git_blob_sha1(new_stale_bytes), "100644"),
+                "scripts/new.sh": (ghdirect.git_blob_sha1(brand_new_bytes), "100755"),
+            }
+            sha_to_bytes = {
+                ghdirect.git_blob_sha1(new_stale_bytes): new_stale_bytes,
+                ghdirect.git_blob_sha1(brand_new_bytes): brand_new_bytes,
+            }
+
+            def _fake_gh_req(method: str, path_or_url: str, token: str, body=None, timeout: int = 45):
+                sha = path_or_url.rsplit("/", 1)[-1]
+                raw = sha_to_bytes[sha]
+                return 200, {"encoding": "base64", "content": base64.b64encode(raw).decode("ascii")}
+
+            with mock.patch.object(ghdirect, "_fetch_remote_head_and_tree", return_value=("deadbeef" * 5, "tree123", remote_blobs)), \
+                 mock.patch.object(ghdirect, "_gh_request", side_effect=_fake_gh_req):
+                # Dry-run first: detects updates + orphan delete without mutating disk
+                dry = ghdirect.pull_workspace_from_github(ws, token="ghp_test", sync_deletes=True, dry_run=True, refresh_baseline=False)
+                self.assertTrue(dry["ok"])
+                self.assertEqual(sorted(dry["wouldUpdate"]), ["scripts/new.sh", "src/stale.cs"])
+                self.assertEqual(dry["wouldDelete"], ["legacy/orphan.cs"])
+                self.assertTrue((ws / "legacy" / "orphan.cs").is_file())
+
+                # Real 1:1 mirror: updates stale, writes new executable, deletes orphan & prunes empty dir
+                res = ghdirect.pull_workspace_from_github(ws, token="ghp_test", sync_deletes=True, dry_run=False, refresh_baseline=False)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["updated"], ["scripts/new.sh", "src/stale.cs"])
+                self.assertEqual(res["deleted"], ["legacy/orphan.cs"])
+                self.assertEqual(res["alreadySyncedCount"], 1)
+                self.assertEqual((ws / "src" / "stale.cs").read_bytes(), new_stale_bytes)
+                self.assertEqual((ws / "scripts" / "new.sh").read_bytes(), brand_new_bytes)
+                self.assertFalse((ws / "legacy" / "orphan.cs").exists())
+                self.assertFalse((ws / "legacy").exists())
+
+            # Path traversal MUST be rejected before any write
+            bad_blobs = {"../../escape.txt": (ghdirect.git_blob_sha1(b"pwn"), "100644")}
+            with mock.patch.object(ghdirect, "_fetch_remote_head_and_tree", return_value=("deadbeef" * 5, "tree123", bad_blobs)):
+                with self.assertRaises(ValueError):
+                    ghdirect.pull_workspace_from_github(ws, token="ghp_test", sync_deletes=True, refresh_baseline=False)
+
+    def test_flight_recorder_resume_detects_stale_account_and_auto_mirrors_without_phone(self) -> None:
+        from unittest import mock
+        import github_direct as ghdirect
+        import local_capabilities as lcap
+
+        with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as fr_tmp:
+            ws = Path(ws_tmp)
+            fr_dir = Path(fr_tmp)
+            fake_rec = {
+                "ok": True,
+                "found": True,
+                "freshestTier": "cloud",
+                "tiers": {"cloud": {"sessionId": "s1", "seq": 11, "status": "closed"}},
+                "termuxOnline": False,
+                "checkpoint": {"sessionId": "s1", "seq": 11, "status": "closed", "commit": "4b6051d3", "nextStep": "Continue"},
+                "rollback": {"rollbackDetected": False},
+                "termuxDirty": {},
+                "errors": {},
+            }
+            fake_diff = {"changed": ["old_orphan.cs"], "deleted": ["new_master.cs"], "headSha": "4b6051d300000000"}
+            fake_mirror = {
+                "ok": True,
+                "head": "4b6051d3",
+                "headFull": "4b6051d300000000",
+                "updatedCount": 1,
+                "deletedCount": 1,
+                "updated": ["new_master.cs"],
+                "deleted": ["old_orphan.cs"],
+            }
+            with mock.patch.object(fr, "recover_session", return_value=fake_rec), \
+                 mock.patch.object(lcap, "get_secret", return_value="ghp_test"), \
+                 mock.patch.object(lcap, "inspect_capabilities", return_value={"alert": ""}), \
+                 mock.patch.object(ghdirect, "diff_workspace_against_github", return_value=fake_diff), \
+                 mock.patch.object(ghdirect, "pull_workspace_from_github", return_value=fake_mirror) as m_pull:
+                # Without --auto-restore: flags STALE_ACCOUNT_BEHIND_GITHUB even with termuxOnline=False!
+                r1 = fr.resume_session(workspace=ws, local_dir=fr_dir, use_remote=True, auto_restore=False)
+                self.assertEqual(r1["verdict"], "STALE_ACCOUNT_BEHIND_GITHUB")
+                self.assertTrue(r1["staleBehindGithub"])
+                self.assertIn("pull-workspace --mirror", r1["action"])
+                pkt = fr.render_resume_packet(r1)
+                self.assertIn("STALE_WORKSPACE|", pkt)
+                m_pull.assert_not_called()
+
+                # With --auto-restore: runs 1:1 GitHub mirror automatically (zero phone dependency!)
+                r2 = fr.resume_session(workspace=ws, local_dir=fr_dir, use_remote=True, auto_restore=True)
+                self.assertEqual(r2["verdict"], "MIRRORED_FROM_GITHUB")
+                self.assertFalse(r2["staleBehindGithub"])
+                m_pull.assert_called_once()
+                pkt2 = fr.render_resume_packet(r2)
+                self.assertIn("AUTO_MIRROR|ok=True|head=4b6051d3|updated=1|deleted_orphans=1", pkt2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
