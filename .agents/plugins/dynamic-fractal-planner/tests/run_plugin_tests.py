@@ -8162,6 +8162,206 @@ class TestW58HorizontalCubicleOrchestration(unittest.TestCase):
         self.assertIn("T0-WORKFLOW-AST-GUARD", [p["id"] for p in canary["probes"]])
 
 
+class TestW62HooklessCompatLayer(unittest.TestCase):
+    """Tests for v2.26.0 AI Studio <-> Antigravity Hookless Multi-Host Workflow Compatibility Layer."""
+
+    def test_host_capabilities_honest_execution_modes(self) -> None:
+        import host_context
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            empty_probes = {
+                "termux_dir": repo / "no_termux",
+                "sdcard_dir": repo / "no_sdcard",
+                "local_dotnet_bin": repo / "no_dotnet",
+                "gh_hosts_file": repo / "no_gh",
+                "omni_local_config": repo / "no_omni",
+                "runtime_env_bridge": repo / "no_rt",
+            }
+            h_cloud = host_context.detect_host(repo, env={"AI_STUDIO": "1"}, probe_paths=empty_probes)
+            self.assertEqual(h_cloud["host_id"], "ai-studio-cloud")
+            self.assertEqual(h_cloud["execution_mode"], "hookless-single-agent")
+            self.assertFalse(h_cloud["capabilities"]["has_native_hooks"])
+            self.assertFalse(h_cloud["capabilities"]["has_subagents"])
+
+            h_ag = host_context.detect_host(
+                repo,
+                env={"ANTIGRAVITY_AGENT": "1", "PROOT_L2S_DIR": "/tmp/proot"},
+                probe_paths=empty_probes,
+            )
+            self.assertEqual(h_ag["host_id"], "antigravity-termux")
+            self.assertEqual(h_ag["execution_mode"], "native-hooks-multi-agent")
+            self.assertTrue(h_ag["capabilities"]["has_native_hooks"])
+            self.assertTrue(h_ag["capabilities"]["has_subagents"])
+
+            h_ci = host_context.detect_host(repo, env={"GITHUB_ACTIONS": "true"}, probe_paths=empty_probes)
+            self.assertEqual(h_ci["host_id"], "ci-runner")
+            self.assertEqual(h_ci["execution_mode"], "hookless-single-agent")
+            self.assertFalse(h_ci["capabilities"]["has_native_hooks"])
+            self.assertFalse(h_ci["capabilities"]["has_subagents"])
+
+            rc_boot, boot_out = host_context.run_host_boot(repo, env={"AI_STUDIO": "1"}, probe_paths=empty_probes)
+            self.assertEqual(rc_boot, 0)
+            self.assertIn("mode=hookless-single-agent", boot_out)
+            self.assertIn("hooks=0|subagents=0", boot_out)
+
+    def test_gitless_snapshot_exact_turn_diff_and_preflight_budget(self) -> None:
+        import hookless_compat
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents" / "docs").mkdir(parents=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            (repo / ".agents" / "docs" / "BUILD_LESSONS.md").write_text(
+                "# Build Lessons\n- software: Always validate JSON schema before writing files.\n",
+                encoding="utf-8",
+            )
+            (repo / ".agents" / "docs" / "EXTRA_REQUESTS.md").write_text(
+                "# Extra Requests\n## Pending Extra Requests\n- Fix pending audio check\n",
+                encoding="utf-8",
+            )
+            (repo / "untouched.py").write_text("LEGACY_BAD = 'FORBIDDEN_TOKEN'\n", encoding="utf-8")
+            (repo / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+            (repo / "obsolete.py").write_text("OLD = 1\n", encoding="utf-8")
+
+            env = {"AI_STUDIO": "1", "DFP_TURN_STATE_DIR": state_td}
+            pre = hookless_compat.run_preflight(
+                repo,
+                prompt="Refactor routing module and add tests",
+                env=env,
+            )
+            self.assertTrue(pre["ok"])
+            self.assertEqual(pre["host"]["execution_mode"], "hookless-single-agent")
+            self.assertLessEqual(len(pre["lines"]), 22)
+            joined_pre = "\n".join(pre["lines"])
+            self.assertIn("PREFLIGHT|OK", joined_pre)
+            self.assertIn("EXTRA_REQUESTS|PENDING=1", joined_pre)
+            self.assertIn("LESSON_1|", joined_pre)
+            self.assertIn("inline_cold_pass_critique", joined_pre)
+            # Zero snapshot pollution inside repo
+            self.assertFalse((repo / ".dfp_turn_state").exists())
+
+            # Mutate workspace: create, modify, delete (untouched.py stays untouched)
+            (repo / "new_helper.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+            (repo / "app.py").write_text("def greet():\n    x = 10\n    return f'hi {x}'\n", encoding="utf-8")
+            (repo / "obsolete.py").unlink()
+
+            diff = hookless_compat.compute_turn_diff(repo, env=env)
+            self.assertTrue(diff["snapshot_present"])
+            self.assertEqual(diff["diff_source"], "turn_snapshot")
+            self.assertEqual(diff["created"], ["new_helper.py"])
+            self.assertEqual(diff["modified"], ["app.py"])
+            self.assertEqual(diff["deleted"], ["obsolete.py"])
+            self.assertNotIn("untouched.py", diff["changed_files"])
+            app_added = diff["added_lines"]["app.py"]
+            self.assertEqual([ln for _, ln in app_added], ["    x = 10", "    return f'hi {x}'"])
+            self.assertEqual([no for no, _ in app_added], [2, 3])
+
+    def test_postflight_blocks_defects_and_passes_clean_turn_via_cli(self) -> None:
+        import hookless_compat
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents" / "docs" / "blueprints").mkdir(parents=True)
+            (repo / ".agents" / "scripts").mkdir(parents=True)
+            (repo / ".agents" / "scripts" / "omni_agent.py").write_text("# shim\n", encoding="utf-8")
+            profile = {
+                "schema_version": 5,
+                "planner_mode": "lean",
+                "diff_rules": [
+                    {
+                        "path_regex": r"\.py$",
+                        "forbid_regex": r"\bFORBIDDEN_TOKEN\b",
+                        "severity": "fail",
+                        "message": "Forbidden token added.",
+                    }
+                ],
+                "blueprint": {"require_by_default": True, "min_score": 85},
+            }
+            (repo / ".agents" / "planner_profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            (repo / ".agents" / "docs" / "EXTRA_REQUESTS.md").write_text(
+                "# Extra Requests\n## Pending Extra Requests\n(No pending requests.)\n",
+                encoding="utf-8",
+            )
+            # Pre-existing legacy line containing FORBIDDEN_TOKEN must NOT false-positive on untouched lines
+            (repo / "core.py").write_text("OLD_REF = FORBIDDEN_TOKEN\ndef ok():\n    return 1\n", encoding="utf-8")
+            env = {"AI_STUDIO": "1", "DFP_TURN_STATE_DIR": state_td}
+
+            # 1) Missing snapshot fallback warns honestly without crashing
+            no_snap = hookless_compat.run_postflight(
+                repo,
+                do_sync=False,
+                run_plugin_tests_flag=False,
+                env=env,
+            )
+            self.assertTrue(any("SNAPSHOT_MISSING|" in w for w in no_snap["warns"]), no_snap["warns"])
+
+            # 2) Preflight snapshot then edit clean line in core.py (legacy line untouched) -> no diff_rule false positive
+            hookless_compat.run_preflight(
+                repo,
+                prompt="Architect new multi-module pipeline with core.py and worker.py",
+                env=env,
+            )
+            (repo / "core.py").write_text("OLD_REF = FORBIDDEN_TOKEN\ndef ok():\n    return 2\n", encoding="utf-8")
+            (repo / "worker.py").write_text("def work():\n    return 3\n", encoding="utf-8")
+            # Missing blueprint on T2+ multi-file code edit MUST fail
+            res_nobp = hookless_compat.run_postflight(
+                repo,
+                do_sync=False,
+                run_plugin_tests_flag=False,
+                env=env,
+            )
+            self.assertFalse(res_nobp["ok"])
+            self.assertTrue(any("BLUEPRINT_FIRST|" in f for f in res_nobp["fails"]), res_nobp["fails"])
+            self.assertFalse(any("Forbidden token added." in f for f in res_nobp["fails"]), res_nobp["fails"])
+
+            # 3) Injecting FORBIDDEN_TOKEN on a newly added line + syntax error + pending EXTRA_REQUESTS all block
+            (repo / "worker.py").write_text("BAD = FORBIDDEN_TOKEN\ndef broken(:\n", encoding="utf-8")
+            (repo / ".agents" / "docs" / "EXTRA_REQUESTS.md").write_text(
+                "# Extra Requests\n## Pending Extra Requests\n- Unfinished item\n",
+                encoding="utf-8",
+            )
+            res_bad = hookless_compat.run_postflight(
+                repo,
+                skip_blueprint=True,
+                do_sync=False,
+                run_plugin_tests_flag=False,
+                env=env,
+            )
+            self.assertFalse(res_bad["ok"])
+            fails_blob = "\n".join(res_bad["fails"])
+            self.assertIn("Python syntax error", fails_blob)
+            self.assertIn("Forbidden token added.", fails_blob)
+            self.assertIn("EXTRA_REQUESTS|", fails_blob)
+
+            # 4) Fix defects & test CLI roundtrip via plan_tool.py preflight + postflight
+            (repo / "worker.py").write_text("def work():\n    return 3\n", encoding="utf-8")
+            (repo / ".agents" / "docs" / "EXTRA_REQUESTS.md").write_text(
+                "# Extra Requests\n## Pending Extra Requests\n(No pending requests.)\n",
+                encoding="utf-8",
+            )
+            cli_post = run_script(
+                "plan_tool.py",
+                [
+                    "--workspace", str(repo),
+                    "postflight",
+                    "--skip-blueprint",
+                    "--no-sync",
+                    "--no-plugin-tests",
+                ],
+                cwd=repo,
+                env_extra=env,
+            )
+            self.assertEqual(cli_post.returncode, 0, cli_post.stdout + cli_post.stderr)
+            self.assertIn("POSTFLIGHT|PASS|", cli_post.stdout)
+            self.assertIn("ADVERSARIAL_SELF_REVIEW|mode=single_thread_cold_pass", cli_post.stdout)
+            self.assertIn("EVOLVE_SCOPE|", cli_post.stdout)
+            self.assertIn("omni_agent.py ship", cli_post.stdout)
+
+
 def _stamp_plugin_tests_passed() -> None:
     art_dir = (os.environ.get("PLANNER_ARTIFACT_DIR") or os.environ.get("CAVERN_ARTIFACT_DIR") or "").strip()
     if not art_dir or os.environ.get("PLANNER_NO_HOOK_STAMP"):

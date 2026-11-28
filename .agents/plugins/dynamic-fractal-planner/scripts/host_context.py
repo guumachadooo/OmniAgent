@@ -179,12 +179,24 @@ def detect_host(
 
     has_git_cli = bool(shutil.which("git"))
     has_gh_cli = bool(shutil.which("gh"))
+    is_antigravity = host_id.startswith("antigravity")
+    hooks_ov = str(e.get("PLANNER_NATIVE_HOOKS") or "").strip().lower()
+    sub_ov = str(e.get("PLANNER_SUBAGENTS") or "").strip().lower()
+    has_native_hooks = (hooks_ov in ("1", "true", "yes")) if hooks_ov else is_antigravity
+    has_subagents = (sub_ov in ("1", "true", "yes")) if sub_ov else is_antigravity
+    if has_native_hooks and has_subagents:
+        execution_mode = "native-hooks-multi-agent"
+    elif has_native_hooks:
+        execution_mode = "native-hooks-single-agent"
+    else:
+        execution_mode = "hookless-single-agent"
     return {
         "host_id": host_id,
         "reason": reason,
         "is_cloud": host_id == "ai-studio-cloud",
-        "is_antigravity": host_id.startswith("antigravity"),
+        "is_antigravity": is_antigravity,
         "is_termux_proot": termux_proot,
+        "execution_mode": execution_mode,
         "capabilities": {
             "has_git": has_git,
             "has_git_cli": has_git_cli,
@@ -195,6 +207,9 @@ def detect_host(
             "has_local_omni_config": has_local_omni_config,
             "has_runtime_env_bridge": has_runtime_env_bridge,
             "is_termux_proot": termux_proot,
+            "has_native_hooks": has_native_hooks,
+            "has_subagents": has_subagents,
+            "execution_mode": execution_mode,
         },
     }
 
@@ -841,8 +856,8 @@ def run_host_boot(
 
     caps = host["capabilities"]
     lines = [
-        f"HOST_BOOT|id={host['host_id']}|reason={host['reason']}|ignore_cloud_env={int(view['ignore_cloud_env_alerts'])}",
-        f"CAPABILITIES|git={int(caps['has_git'])}|gh={int(caps['has_gh_auth'])}|dotnet={int(caps['has_local_dotnet'])}|sdcard={int(caps['has_sdcard'])}|omni_cfg={int(caps['has_local_omni_config'])}|rt_env={int(caps['has_runtime_env_bridge'])}",
+        f"HOST_BOOT|id={host['host_id']}|reason={host['reason']}|ignore_cloud_env={int(view['ignore_cloud_env_alerts'])}|mode={caps.get('execution_mode', 'hookless-single-agent')}",
+        f"CAPABILITIES|git={int(caps['has_git'])}|gh={int(caps['has_gh_auth'])}|dotnet={int(caps['has_local_dotnet'])}|sdcard={int(caps['has_sdcard'])}|omni_cfg={int(caps['has_local_omni_config'])}|rt_env={int(caps['has_runtime_env_bridge'])}|hooks={int(caps.get('has_native_hooks', False))}|subagents={int(caps.get('has_subagents', False))}",
     ]
     if view["matrix_present"]:
         lines.append(

@@ -325,7 +325,24 @@ def _rule_matches_path(rule: dict[str, Any], rel: str) -> bool:
     return True
 
 
-def check_diff_rules(repo: Path, files: list[str], profile: dict[str, Any], fails: list[str], warns: list[str]) -> None:
+def _resolve_added_lines(
+    repo: Path,
+    rel_path: str,
+    added_lines_override: dict[str, list[tuple[int, str]]] | None = None,
+) -> list[tuple[int, str]]:
+    if added_lines_override is not None and rel_path in added_lines_override:
+        return list(added_lines_override[rel_path])
+    return get_added_lines(repo, rel_path)
+
+
+def check_diff_rules(
+    repo: Path,
+    files: list[str],
+    profile: dict[str, Any],
+    fails: list[str],
+    warns: list[str],
+    added_lines_override: dict[str, list[tuple[int, str]]] | None = None,
+) -> None:
     rules = profile.get("diff_rules") or []
     if not rules:
         return
@@ -335,7 +352,7 @@ def check_diff_rules(repo: Path, files: list[str], profile: dict[str, Any], fail
         if not matching_rules:
             continue
 
-        added = get_added_lines(repo, rel)
+        added = _resolve_added_lines(repo, rel, added_lines_override)
         if not added:
             continue
         full = repo / rel
@@ -371,7 +388,14 @@ def check_diff_rules(repo: Path, files: list[str], profile: dict[str, Any], fail
                         bucket.append(f"{rel}:{line_no}: {msg_tpl}")
 
 
-def check_key_parity_rules(repo: Path, files: list[str], profile: dict[str, Any], fails: list[str], warns: list[str]) -> None:
+def check_key_parity_rules(
+    repo: Path,
+    files: list[str],
+    profile: dict[str, Any],
+    fails: list[str],
+    warns: list[str],
+    added_lines_override: dict[str, list[tuple[int, str]]] | None = None,
+) -> None:
     for r in profile.get("key_parity_rules") or []:
         rel = (r.get("path") or "").replace("\\", "/").lstrip("./")
         if not rel:
@@ -397,7 +421,7 @@ def check_key_parity_rules(repo: Path, files: list[str], profile: dict[str, Any]
                 bucket = warns if sev == "warn" else fails
                 msg_tpl = r.get("message") or "Added key `{key}` missing from target locale/block."
 
-                for line_no, raw in get_added_lines(repo, rel):
+                for line_no, raw in _resolve_added_lines(repo, rel, added_lines_override):
                     m_k = re.search(key_pat, raw)
                     if not m_k:
                         continue
@@ -437,7 +461,7 @@ def check_key_parity_rules(repo: Path, files: list[str], profile: dict[str, Any]
                 continue
             if not ref_prefs and not ref_preg and Path(f_rel).suffix.lower() not in ORPHAN_CHECK_EXTS:
                 continue
-            for line_no, raw in get_added_lines(repo, f_rel):
+            for line_no, raw in _resolve_added_lines(repo, f_rel, added_lines_override):
                 code = strip_line_comment(raw) if strip_comm else raw
                 if not code.strip():
                     continue
@@ -1113,12 +1137,26 @@ def _vc_version_sync(ctx: dict[str, Any]) -> None:
 
 @verify_check("diff_rules", scope="static", cost_ms=15)
 def _vc_diff_rules(ctx: dict[str, Any]) -> None:
-    check_diff_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"])
+    check_diff_rules(
+        ctx["repo"],
+        ctx["files"],
+        ctx["profile"],
+        ctx["fails"],
+        ctx["warns"],
+        added_lines_override=ctx.get("added_lines_override"),
+    )
 
 
 @verify_check("key_parity_rules", scope="static", cost_ms=15)
 def _vc_key_parity_rules(ctx: dict[str, Any]) -> None:
-    check_key_parity_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"])
+    check_key_parity_rules(
+        ctx["repo"],
+        ctx["files"],
+        ctx["profile"],
+        ctx["fails"],
+        ctx["warns"],
+        added_lines_override=ctx.get("added_lines_override"),
+    )
 
 
 @verify_check("balanced_brackets", scope="static", cost_ms=20)
@@ -1221,6 +1259,7 @@ def run_static_checks(
     changed: list[str] | None = None,
     scan_all: bool = False,
     host_id: str = "all",
+    added_lines_override: dict[str, list[tuple[int, str]]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Run all registered `@verify_check` static guardrails (<0.5s; safe for Stop hook auto-verify)."""
     files = list(changed) if changed is not None else get_changed_files(repo, profile, scan_all=scan_all)
@@ -1233,6 +1272,7 @@ def run_static_checks(
         "fails": fails,
         "warns": warns,
         "scan_all": scan_all,
+        "added_lines_override": added_lines_override,
     }
     for entry in VERIFY_CHECKS:
         if entry["scope"] != "static":

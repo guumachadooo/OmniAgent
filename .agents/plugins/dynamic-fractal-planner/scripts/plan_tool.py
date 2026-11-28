@@ -1131,6 +1131,36 @@ def cmd_host(args: argparse.Namespace, ws_root: Path) -> int:
     return host_context.main(sub_argv)
 
 
+def cmd_hookless_compat(args: argparse.Namespace, ws_root: Path) -> int:
+    """Delegate hookless multi-host `preflight`/`postflight` rails to `hookless_compat.py`."""
+    import hookless_compat  # noqa: E402
+
+    sub_argv = ["--workspace", str(ws_root), args.cmd]
+    for flag, attr in (
+        ("--prompt", "prompt"),
+        ("--summary", "summary"),
+        ("--next", "next"),
+        ("--roadmap", "roadmap"),
+        ("--wave", "wave"),
+    ):
+        val = getattr(args, attr, "")
+        if val:
+            sub_argv.extend([flag, str(val)])
+    for flag, attr in (
+        ("--skip-blueprint", "skip_blueprint"),
+        ("--keep-snapshot", "keep_snapshot"),
+        ("--no-sync", "no_sync"),
+        ("--run-build", "run_build"),
+        ("--no-plugin-tests", "no_plugin_tests"),
+        ("--clear-snapshot", "clear_snapshot"),
+        ("--prefer-snapshot", "prefer_snapshot"),
+        ("--json", "json"),
+    ):
+        if getattr(args, attr, False):
+            sub_argv.append(flag)
+    return hookless_compat.main(sub_argv)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Universal Dynamic Fractal Plan Engine & Project Bootstrapper.")
     parser.add_argument("--dir", default=None, help="Artifact directory override.")
@@ -1334,6 +1364,26 @@ def main() -> None:
     p_hcls.add_argument("--apply", action="store_true")
     p_hcls.add_argument("--json", action="store_true")
 
+    p_pre = sub.add_parser("preflight", help="Hookless pre-edit rail: turn snapshot + host/triage/blueprint/lessons.")
+    p_pre.add_argument("--prompt", default="")
+    p_pre.add_argument("--skip-blueprint", action="store_true")
+    p_pre.add_argument("--keep-snapshot", action="store_true")
+    p_pre.add_argument("--json", action="store_true")
+
+    p_post = sub.add_parser("postflight", help="Hookless post-edit rail: exact diff + static/BP/QA/co-evolve/gov/token + critique + ship.")
+    p_post.add_argument("--prompt", default="")
+    p_post.add_argument("--summary", default="")
+    p_post.add_argument("--next", default="")
+    p_post.add_argument("--roadmap", default="")
+    p_post.add_argument("--wave", default="")
+    p_post.add_argument("--skip-blueprint", action="store_true")
+    p_post.add_argument("--no-sync", action="store_true")
+    p_post.add_argument("--run-build", action="store_true")
+    p_post.add_argument("--no-plugin-tests", action="store_true")
+    p_post.add_argument("--clear-snapshot", action="store_true")
+    p_post.add_argument("--prefer-snapshot", action="store_true")
+    p_post.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     ws_root = resolve_workspace_root(args.workspace)
     if args.cmd == "triage":
@@ -1381,6 +1431,8 @@ def main() -> None:
         raise SystemExit(cmd_closeout(args, ws_root))
     if args.cmd in ("host-boot", "host-status", "host-audit", "host-classify"):
         raise SystemExit(cmd_host(args, ws_root))
+    if args.cmd in ("preflight", "postflight"):
+        raise SystemExit(cmd_hookless_compat(args, ws_root))
 
     art_dir = resolve_artifact_dir(args.dir)
     if args.cmd == "init":
