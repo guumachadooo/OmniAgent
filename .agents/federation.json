@@ -159,6 +159,11 @@
           "exclude": []
         },
         {
+          "src": "CavernSamples/CavernizeAndroid/Theme/OneUiTheme.Controls.cs",
+          "dst": "OmniAgentAndroid/SharedOneUi/OneUiTheme.Controls.cs",
+          "exclude": []
+        },
+        {
           "src": "CavernSamples/CavernizeAndroid/Views/OneUiIconView.cs",
           "dst": "OmniAgentAndroid/SharedOneUi/OneUiIconView.cs",
           "exclude": []

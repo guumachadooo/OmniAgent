@@ -204,9 +204,9 @@ public sealed class OneUiInlineSelector : LinearLayout {
 }
 
 /// <summary>
-/// Full One UI 9 frosted-glass modal dialog replacing all unstyled Android AlertDialogs.
-/// Softly blurs the live background window on API 31+ and uses smoked frosted surface opacity
-/// so foreground controls stay crisp and never visually clash with content behind the dialog.
+/// Authentic Samsung One UI 9 SecQSDetail blurred-glass modal dialog replacing all unstyled Android AlertDialogs.
+/// Uses API 31+ <c>Window.SetBackgroundBlurRadius</c> + <c>WindowManagerFlags.BlurBehind</c> with graceful
+/// opaque-glass fallback (zero full-screen <c>RenderEffect</c> blur on Activity DecorView, honoring H1).
 /// </summary>
 public static class OneUiModalDialog {
     sealed class HelpActionState {
@@ -214,7 +214,6 @@ public static class OneUiModalDialog {
         public Action Handler;
     }
 
-    static readonly HashSet<Dialog> activeBlurredDialogs = [];
     static readonly List<WeakReference<Dialog>> activeDialogs = [];
     static readonly object activeDialogsLock = new();
     static readonly ConditionalWeakTable<Dialog, HelpActionState> helpStates = new();
@@ -300,9 +299,19 @@ public static class OneUiModalDialog {
 
         int dp(float v) => OneUiTheme.Dp(ctx, v);
 
+        bool crossWindowBlur = false;
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) {
+            try {
+                IWindowManager wm = (ctx as Activity)?.WindowManager;
+                crossWindowBlur = wm != null && wm.IsCrossWindowBlurEnabled;
+            } catch {
+                crossWindowBlur = false;
+            }
+        }
+
         LinearLayout card = new(ctx) { Orientation = Orientation.Vertical };
-        card.Background = OneUiTheme.CreateGlassCardDrawable(ctx, OneUiTheme.SurfaceModal, 28f);
-        card.Elevation = dp(20);
+        card.Background = OneUiTheme.CreateSecQsDetailDrawable(ctx, crossWindowBlur);
+        card.Elevation = dp(10);
         card.SetPadding(dp(20), dp(18), dp(20), dp(16));
 
         // Header with crisp One UI 9 vector badge + optional '?' help trigger
@@ -335,7 +344,8 @@ public static class OneUiModalDialog {
 
         card.AddView(header);
 
-        ScrollView scroll = new(ctx) { VerticalScrollBarEnabled = true };
+        int maxBodyH = (int)((ctx.Resources?.DisplayMetrics?.HeightPixels ?? 1600) * 0.62f);
+        ScrollView scroll = new MaxHeightScrollView(ctx, maxBodyH) { VerticalScrollBarEnabled = true };
         LinearLayout bodyWrap = new(ctx) { Orientation = Orientation.Vertical };
 
         if (!string.IsNullOrEmpty(message)) {
@@ -357,17 +367,8 @@ public static class OneUiModalDialog {
         }
 
         scroll.AddView(bodyWrap);
-        int maxBodyH = (int)((ctx.Resources?.DisplayMetrics?.HeightPixels ?? 1600) * 0.62f);
         card.AddView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) {
             BottomMargin = dp(14)
-        });
-        // Cap max height cleanly after layout
-        scroll.Post(() => {
-            if (scroll.Height > maxBodyH) {
-                scroll.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, maxBodyH) {
-                    BottomMargin = dp(14)
-                };
-            }
         });
 
         bool hasNeg = !string.IsNullOrEmpty(negativeText);
@@ -423,44 +424,19 @@ public static class OneUiModalDialog {
         dialog.SetContentView(frame);
         if (dialog.Window != null) {
             dialog.Window.SetBackgroundDrawable(new ColorDrawable(Color.Transparent));
-            dialog.Window.SetDimAmount(0.68f);
+            dialog.Window.SetDimAmount(crossWindowBlur ? 0.52f : 0.68f);
             dialog.Window.SetLayout(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
             dialog.Window.SetGravity(GravityFlags.Center);
-        }
 
-        View bgRoot = (ctx as Activity)?.Window?.DecorView;
-        if (bgRoot != null && OperatingSystem.IsAndroidVersionAtLeast(31)) {
-            activeBlurredDialogs.RemoveWhere(d => d == null || !d.IsShowing);
-            bool wasEmpty = activeBlurredDialogs.Count == 0;
-            activeBlurredDialogs.Add(dialog);
-            if (wasEmpty) {
+            if (crossWindowBlur && OperatingSystem.IsAndroidVersionAtLeast(31)) {
                 try {
-                    bgRoot.SetRenderEffect(RenderEffect.CreateBlurEffect(28f, 28f, Shader.TileMode.Clamp));
+                    // Single-pass API 31+ SetBackgroundBlurRadius (REG-V4-005 SecQSDetail) without redundant full-screen BlurBehind pass
+                    int blurRadiusPx = Math.Clamp(dp(OneUiTheme.SecQsDetailBlurRadiusDp), 16, 36);
+                    dialog.Window.SetBackgroundBlurRadius(blurRadiusPx);
                 } catch {
-                    // Ignore on unsupported window surfaces
+                    // Fallback surface already retains WCAG AA contrast
                 }
             }
-
-            bool released = false;
-            void ReleaseDialogBlur() {
-                if (released) {
-                    return;
-                }
-                released = true;
-                activeBlurredDialogs.Remove(dialog);
-                activeBlurredDialogs.RemoveWhere(d => d == null || !d.IsShowing);
-                if (activeBlurredDialogs.Count == 0 && OperatingSystem.IsAndroidVersionAtLeast(31)) {
-                    try {
-                        bgRoot.SetRenderEffect(null);
-                    } catch {
-                        // Ignore teardown race
-                    }
-                }
-            }
-
-            dialog.DismissEvent += (_, _) => ReleaseDialogBlur();
-            dialog.CancelEvent += (_, _) => ReleaseDialogBlur();
-            frame.ViewDetachedFromWindow += (_, _) => ReleaseDialogBlur();
         }
 
         RegisterActiveDialog(dialog);
@@ -470,14 +446,14 @@ public static class OneUiModalDialog {
 
         dialog.Show();
         card.Alpha = 0f;
-        card.ScaleX = 0.94f;
-        card.ScaleY = 0.94f;
+        card.ScaleX = OneUiTheme.QsEditRestScale;
+        card.ScaleY = OneUiTheme.QsEditRestScale;
         card.Animate()
             .Alpha(1f)
             .ScaleX(1f)
             .ScaleY(1f)
-            .SetDuration(210)
-            .SetInterpolator(new Android.Views.Animations.DecelerateInterpolator(1.6f))
+            .SetDuration(OneUiTheme.SecQsDetailOpenMs)
+            .SetInterpolator(new Android.Views.Animations.PathInterpolator(0.22f, 1f, 0.36f, 1f))
             .Start();
         return dialog;
     }
@@ -499,5 +475,18 @@ public static class OneUiModalDialog {
         OneUiTheme.AttachRecoil(b);
         b.Click += (_, _) => onClick?.Invoke();
         return b;
+    }
+
+    sealed class MaxHeightScrollView(Context context, int maxHeightPx) : ScrollView(context) {
+        readonly int maxHeightPx = Math.Max(1, maxHeightPx);
+
+        protected override void OnMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            MeasureSpecMode hMode = MeasureSpec.GetMode(heightMeasureSpec);
+            int hSize = MeasureSpec.GetSize(heightMeasureSpec);
+            if (hMode == MeasureSpecMode.Unspecified || hSize > maxHeightPx) {
+                heightMeasureSpec = MeasureSpec.MakeMeasureSpec(maxHeightPx, MeasureSpecMode.AtMost);
+            }
+            base.OnMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
     }
 }

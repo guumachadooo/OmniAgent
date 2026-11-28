@@ -22,16 +22,40 @@ jobs:
       - name: Zero-Quota Sync Cavernize One UI 9 Design Kit
         run: |
           python3 - <<'PY'
-          import hashlib, pathlib, urllib.request
+          import hashlib, json, pathlib, urllib.request
           from datetime import datetime, timezone
 
           raw_base = "https://raw.githubusercontent.com/guumachadooo/Cavern/master"
           targets = [
               ("CavernSamples/CavernizeAndroid/Theme/OneUiTheme.cs", "OmniAgentAndroid/SharedOneUi/OneUiTheme.cs"),
+              ("CavernSamples/CavernizeAndroid/Theme/OneUiTheme.Controls.cs", "OmniAgentAndroid/SharedOneUi/OneUiTheme.Controls.cs"),
               ("CavernSamples/CavernizeAndroid/Views/OneUiIconView.cs", "OmniAgentAndroid/SharedOneUi/OneUiIconView.cs"),
               ("CavernSamples/CavernizeAndroid/Views/OneUiComponents.cs", "OmniAgentAndroid/SharedOneUi/OneUiComponents.cs"),
               ("CavernSamples/CavernizeAndroid/Assets/fonts/sf_pro_android_ui.ttf", "OmniAgentAndroid/Assets/fonts/sf_pro_android_ui.ttf"),
           ]
+          def _load_kit_targets(raw_json):
+              data = json.loads(raw_json)
+              mirror = next((m for m in data.get("mirrors", []) if m.get("name") == "cavern-oneui9-design-kit"), None)
+              if not mirror:
+                  return None
+              pairs = [(str(m["src"]), str(m["dst"])) for m in mirror.get("mappings", []) if m.get("src") and m.get("dst")]
+              return pairs or None
+          try:
+              req = urllib.request.Request(f"{raw_base}/.agents/federation.json", headers={"User-Agent": "OmniAgent-DesignSync/2.1"})
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  remote_targets = _load_kit_targets(r.read().decode("utf-8"))
+              if remote_targets:
+                  targets = remote_targets
+          except Exception as exc:
+              print(f"[design-sync] Remote federation.json unavailable ({exc}); checking local federation.json")
+              fed_local = pathlib.Path(".agents/federation.json")
+              if fed_local.exists():
+                  try:
+                      local_targets = _load_kit_targets(fed_local.read_text(encoding="utf-8"))
+                      if local_targets:
+                          targets = local_targets
+                  except Exception as lex:
+                      print(f"[design-sync] Local federation.json parse fallback: {lex}")
           h = hashlib.sha256()
           synced = 0
           for src, dst in targets:
