@@ -388,7 +388,7 @@ public sealed class QuadAiStudioActivity : Activity {
 
     string ReadClipboardText() {
         try {
-            ClipboardManager cm = (ClipboardManager)GetSystemService(ClipboardService);
+            Android.Content.ClipboardManager cm = (Android.Content.ClipboardManager)GetSystemService(ClipboardService);
             if (cm?.HasPrimaryClip != true || cm.PrimaryClip == null || cm.PrimaryClip.ItemCount <= 0) {
                 return "";
             }
@@ -400,7 +400,7 @@ public sealed class QuadAiStudioActivity : Activity {
 
     void ClearClipboardBestEffort() {
         try {
-            ClipboardManager cm = (ClipboardManager)GetSystemService(ClipboardService);
+            Android.Content.ClipboardManager cm = (Android.Content.ClipboardManager)GetSystemService(ClipboardService);
             if (cm == null) {
                 return;
             }
