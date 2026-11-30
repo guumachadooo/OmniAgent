@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cavernize AI Studio Cloud Mirror (E2E Zero-Token)
 // @namespace    https://github.com/guumachadooo/Cavern
-// @version      1.2.0
+// @version      1.2.1
 // @description  Zero-token E2E encrypted AI Studio chat & Thinking mirror to Cloudflare DO + 1-click sanitized Spike S2 X-Ray
 // @author       Cavernize Ecosystem
 // @match        https://aistudio.google.com/*
@@ -14,10 +14,12 @@
 // @connect      workers.dev
 // ==/UserScript==
 
+/* global globalThis, Buffer, CompressionStream, DecompressionStream, module, unsafeWindow, GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_registerMenuCommand */
+
 (function () {
   "use strict";
 
-  const SCRIPT_VERSION = "1.2.0";
+  const SCRIPT_VERSION = "1.2.1";
   const DEFAULT_RELAY_URL = "https://cavernize-diag-relay.gustavomponciano2.workers.dev";
   const DEBOUNCE_MS = 2000;
   const MAX_XRAY_JSON_BYTES = 7800; // Strict <8 KB Spike S2 budget
@@ -651,7 +653,7 @@
   // ==================== BROWSER RUNTIME STATE & CONFIG ====================
 
   const state = {
-    relayUrl: "",
+    relayUrl: DEFAULT_RELAY_URL,
     pairSecret: "",
     paused: false,
     status: "unconfigured", // unconfigured | syncing | synced | error | paused
