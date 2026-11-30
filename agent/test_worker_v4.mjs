@@ -576,6 +576,7 @@ test("Tampermonkey aistudio_cloud_mirror.user.js v4 WebCrypto, secret redaction,
   assert.ok(!xrayJson.includes("secret_query"));
   assert.equal(xray.thinkingObservedInNet, true);
   assert.equal(tm.extractConvIdFromUrl("https://aistudio.google.com/app/prompts/1AbCdEfGhIj"), "ais_1AbCdEfGhIj");
+  assert.ok(!src.includes(".innerHTML"), "Userscript must never assign .innerHTML (Google TrustedTypes CSP blocks it)");
 });
 
 

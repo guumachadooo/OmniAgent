@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Cavernize AI Studio Cloud Mirror (E2E Zero-Token)
 // @namespace    https://github.com/guumachadooo/Cavern
-// @version      1.0.0
+// @version      1.1.0
 // @description  Zero-token E2E encrypted AI Studio chat & Thinking mirror to Cloudflare DO + 1-click sanitized Spike S2 X-Ray
 // @author       Cavernize Ecosystem
 // @match        https://aistudio.google.com/*
+// @noframes
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -16,7 +17,8 @@
 (function () {
   "use strict";
 
-  const SCRIPT_VERSION = "1.0.0";
+  const SCRIPT_VERSION = "1.1.0";
+  const DEFAULT_RELAY_URL = "https://cavernize-diag-relay.gustavomponciano2.workers.dev";
   const DEBOUNCE_MS = 2000;
   const MAX_XRAY_JSON_BYTES = 7800; // Strict <8 KB Spike S2 budget
   const MAX_NET_SAMPLES = 16;
@@ -1046,103 +1048,143 @@
     if (st === "syncing") return "#f59e0b";
     if (st === "error") return "#ef4444";
     if (st === "paused") return "#6366f1";
-    return "#64748b";
+    return "#f59e0b";
+  }
+
+  function makeEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
   }
 
   function mountUi() {
-    if (uiRefs || !document.body) return;
+    const rootTarget = document.body || document.documentElement;
+    if (!rootTarget) return;
+    if (uiRefs && uiRefs.host && uiRefs.host.isConnected) return;
+    uiRefs = null;
+
     const host = document.createElement("div");
     host.id = "cavern-tm-mirror-host";
-    host.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147483640;font-family:system-ui,-apple-system,sans-serif;";
+    host.style.cssText =
+      "position:fixed;right:12px;top:58px;z-index:2147483647;font-family:system-ui,-apple-system,sans-serif;pointer-events:auto;";
     const shadow = host.attachShadow({ mode: "closed" });
-    shadow.innerHTML = `
-      <style>
-        .wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
-        .dot {
-          width: 12px; height: 12px; border-radius: 999px; border: 2px solid rgba(15,23,42,0.85);
-          cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.45); transition: transform .15s ease;
-          padding: 0; outline: none;
-        }
-        .dot:hover { transform: scale(1.25); }
-        .panel {
-          display: none; width: 278px; background: rgba(15,23,42,0.95); color: #e2e8f0;
-          border: 1px solid rgba(148,163,184,0.25); border-radius: 14px; padding: 12px;
-          box-shadow: 0 12px 32px rgba(0,0,0,0.5); font-size: 12px; line-height: 1.4;
-          backdrop-filter: blur(12px);
-        }
-        .panel.open { display: block; }
-        .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 600; font-size: 12.5px; }
-        .meta { color: #94a3b8; font-size: 11px; margin-bottom: 8px; word-break: break-all; }
-        .err { color: #fca5a5; font-size: 11px; margin-bottom: 8px; display: none; }
-        .row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
-        button.btn {
-          flex: 1; min-width: 78px; background: rgba(51,65,85,0.8); color: #f8fafc;
-          border: 1px solid rgba(148,163,184,0.25); border-radius: 8px; padding: 5px 8px;
-          font-size: 11px; cursor: pointer; font-weight: 500;
-        }
-        button.btn:hover { background: rgba(71,85,105,0.95); }
-        button.btn.pri { background: #2563eb; border-color: #3b82f6; }
-        .cfg { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.2); }
-        .cfg.open { display: block; }
-        input, textarea {
-          width: 100%; box-sizing: border-box; background: rgba(2,6,23,0.8); color: #f8fafc;
-          border: 1px solid rgba(148,163,184,0.3); border-radius: 7px; padding: 6px 8px;
-          font-size: 11px; margin-bottom: 6px; font-family: ui-monospace, monospace;
-        }
-        label { display: block; color: #94a3b8; font-size: 10.5px; margin-bottom: 3px; }
-      </style>
-      <div class="wrap">
-        <div class="panel" id="panel">
-          <div class="hdr">
-            <span>Cavernize E2E Mirror</span>
-            <span id="badge" style="font-size:10.5px;color:#94a3b8;">v${SCRIPT_VERSION}</span>
-          </div>
-          <div class="meta" id="meta">Status: unconfigured</div>
-          <div class="err" id="err"></div>
-          <div class="row">
-            <button class="btn pri" id="btnXray" type="button">Run X-Ray (S2)</button>
-            <button class="btn" id="btnSync" type="button">Sync Now</button>
-          </div>
-          <div class="row">
-            <button class="btn" id="btnPause" type="button">Pause</button>
-            <button class="btn" id="btnCfg" type="button">Configure</button>
-          </div>
-          <div class="cfg" id="cfg">
-            <label>Paste JSON config OR fill fields below:</label>
-            <textarea id="inJson" rows="2" placeholder='{"relayUrl":"https://...workers.dev","pairSecret":"64-hex"}'></textarea>
-            <label>Relay URL</label>
-            <input id="inUrl" type="text" placeholder="https://cavernize-diag-relay....workers.dev" />
-            <label>Pair Secret (64 hex)</label>
-            <input id="inSecret" type="password" placeholder="CAVERN_BRIDGE_PAIR_SECRET" />
-            <button class="btn pri" id="btnSave" type="button" style="width:100%;">Save & Test X-Ray</button>
-          </div>
-        </div>
-        <button class="dot" id="dot" type="button" title="Cavernize AI Studio Mirror"></button>
-      </div>
-    `;
-    document.body.appendChild(host);
 
-    const $ = (id) => shadow.getElementById(id);
+    // 100% TrustedTypes-safe DOM construction (NEVER uses innerHTML on Google origin!)
+    const styleEl = document.createElement("style");
+    styleEl.textContent = [
+      ".wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }",
+      ".dot { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; background: rgba(15,23,42,0.92); color: #f8fafc; border: 1.5px solid rgba(148,163,184,0.45); cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.55); font-size: 11px; font-weight: 600; outline: none; backdrop-filter: blur(8px); -webkit-tap-highlight-color: transparent; }",
+      ".dot-led { width: 9px; height: 9px; border-radius: 999px; background: #f59e0b; flex-shrink: 0; }",
+      ".panel { display: none; width: min(300px, calc(100vw - 24px)); background: rgba(15,23,42,0.97); color: #e2e8f0; border: 1px solid rgba(148,163,184,0.35); border-radius: 14px; padding: 12px; box-shadow: 0 14px 36px rgba(0,0,0,0.65); font-size: 12px; line-height: 1.4; backdrop-filter: blur(14px); }",
+      ".panel.open { display: block; }",
+      ".hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 600; font-size: 12.5px; }",
+      ".meta { color: #94a3b8; font-size: 11px; margin-bottom: 8px; white-space: pre-line; word-break: break-word; }",
+      ".err { color: #fca5a5; font-size: 11px; margin-bottom: 8px; display: none; word-break: break-word; }",
+      ".row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }",
+      "button.btn { flex: 1; min-width: 82px; background: rgba(51,65,85,0.88); color: #f8fafc; border: 1px solid rgba(148,163,184,0.3); border-radius: 8px; padding: 7px 9px; font-size: 11.5px; cursor: pointer; font-weight: 600; }",
+      "button.btn.pri { background: #2563eb; border-color: #3b82f6; }",
+      ".cfg { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.22); }",
+      ".cfg.open { display: block; }",
+      "input, textarea { width: 100%; box-sizing: border-box; background: rgba(2,6,23,0.9); color: #f8fafc; border: 1px solid rgba(148,163,184,0.35); border-radius: 7px; padding: 7px 8px; font-size: 11.5px; margin-bottom: 6px; font-family: ui-monospace, monospace; }",
+      "label { display: block; color: #94a3b8; font-size: 10.5px; margin-bottom: 3px; }",
+    ].join("\n");
+    shadow.appendChild(styleEl);
+
+    const wrap = makeEl("div", "wrap");
+    const dot = makeEl("button", "dot");
+    dot.type = "button";
+    dot.title = "Cavernize AI Studio Mirror";
+    const dotLed = makeEl("span", "dot-led");
+    const dotTxt = makeEl("span", "", "Cavern");
+    dot.appendChild(dotLed);
+    dot.appendChild(dotTxt);
+
+    const panel = makeEl("div", "panel");
+    const hdr = makeEl("div", "hdr");
+    hdr.appendChild(makeEl("span", "", "Cavernize E2E Mirror"));
+    const badge = makeEl("span", "", `v${SCRIPT_VERSION}`);
+    badge.style.cssText = "font-size:10.5px;color:#94a3b8;";
+    hdr.appendChild(badge);
+    panel.appendChild(hdr);
+
+    const meta = makeEl("div", "meta", "Status: unconfigured");
+    const err = makeEl("div", "err", "");
+    panel.appendChild(meta);
+    panel.appendChild(err);
+
+    const row1 = makeEl("div", "row");
+    const btnXray = makeEl("button", "btn pri", "Run X-Ray (S2)");
+    btnXray.type = "button";
+    const btnSync = makeEl("button", "btn", "Sync Now");
+    btnSync.type = "button";
+    row1.appendChild(btnXray);
+    row1.appendChild(btnSync);
+    panel.appendChild(row1);
+
+    const row2 = makeEl("div", "row");
+    const btnPause = makeEl("button", "btn", "Pause");
+    btnPause.type = "button";
+    const btnCfg = makeEl("button", "btn", "Configure");
+    btnCfg.type = "button";
+    row2.appendChild(btnPause);
+    row2.appendChild(btnCfg);
+    panel.appendChild(row2);
+
+    const cfg = makeEl("div", "cfg");
+    cfg.appendChild(makeEl("label", "", "Pair Secret (64 hex CAVERN_BRIDGE_PAIR_SECRET):"));
+    const inSecret = makeEl("input");
+    inSecret.type = "password";
+    inSecret.placeholder = "Cole aqui seu CAVERN_BRIDGE_PAIR_SECRET";
+    cfg.appendChild(inSecret);
+
+    cfg.appendChild(makeEl("label", "", "Relay URL (ja preenchido):"));
+    const inUrl = makeEl("input");
+    inUrl.type = "text";
+    inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
+    cfg.appendChild(inUrl);
+
+    cfg.appendChild(makeEl("label", "", "Ou cole JSON completo (opcional):"));
+    const inJson = makeEl("textarea");
+    inJson.rows = 2;
+    inJson.placeholder = '{"relayUrl":"https://...","pairSecret":"64-hex"}';
+    cfg.appendChild(inJson);
+
+    const btnSave = makeEl("button", "btn pri", "Save & Test X-Ray");
+    btnSave.type = "button";
+    btnSave.style.width = "100%";
+    cfg.appendChild(btnSave);
+    panel.appendChild(cfg);
+
+    wrap.appendChild(dot);
+    wrap.appendChild(panel);
+    shadow.appendChild(wrap);
+    rootTarget.appendChild(host);
+
     uiRefs = {
-      dot: $("dot"),
-      panel: $("panel"),
-      meta: $("meta"),
-      err: $("err"),
-      cfg: $("cfg"),
-      btnXray: $("btnXray"),
-      btnSync: $("btnSync"),
-      btnPause: $("btnPause"),
-      btnCfg: $("btnCfg"),
-      btnSave: $("btnSave"),
-      inJson: $("inJson"),
-      inUrl: $("inUrl"),
-      inSecret: $("inSecret"),
+      host,
+      dot,
+      dotLed,
+      dotTxt,
+      panel,
+      meta,
+      err,
+      cfg,
+      btnXray,
+      btnSync,
+      btnPause,
+      btnCfg,
+      btnSave,
+      inJson,
+      inUrl,
+      inSecret,
     };
 
     uiRefs.dot.addEventListener("click", () => {
       state.uiPanelOpen = !state.uiPanelOpen;
       if (state.uiPanelOpen && state.status === "unconfigured") {
         state.uiConfigOpen = true;
+        uiRefs.inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
       }
       updateUi();
     });
@@ -1166,7 +1208,7 @@
     uiRefs.btnCfg.addEventListener("click", () => {
       state.uiConfigOpen = !state.uiConfigOpen;
       if (state.uiConfigOpen) {
-        uiRefs.inUrl.value = state.relayUrl || "";
+        uiRefs.inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
         uiRefs.inSecret.value = "";
         uiRefs.inJson.value = "";
       }
@@ -1174,7 +1216,7 @@
     });
     uiRefs.btnSave.addEventListener("click", async () => {
       try {
-        let u = uiRefs.inUrl.value.trim();
+        let u = uiRefs.inUrl.value.trim() || DEFAULT_RELAY_URL;
         let s = uiRefs.inSecret.value.trim();
         const rawJson = uiRefs.inJson.value.trim();
         if (rawJson) {
@@ -1202,13 +1244,19 @@
 
   function updateUi() {
     if (!uiRefs) return;
-    uiRefs.dot.style.background = statusColor(state.status);
+    uiRefs.dotLed.style.background = statusColor(state.status);
+    uiRefs.dotTxt.textContent =
+      state.status === "unconfigured"
+        ? "Cavern (Setup)"
+        : state.status === "synced"
+        ? `Cavern (${state.syncedTurns})`
+        : `Cavern (${state.status})`;
     uiRefs.dot.title = `Cavernize E2E Mirror: ${state.status} (${state.syncedTurns} turns, ${state.syncedThoughts} thoughts)`;
     uiRefs.panel.classList.toggle("open", state.uiPanelOpen);
     uiRefs.cfg.classList.toggle("open", state.uiConfigOpen);
     uiRefs.btnPause.textContent = state.paused ? "Resume" : "Pause";
     const convId = extractConvIdFromUrl(window.location.href);
-    const xrayLabel = state.xrayUploadedUtc ? `X-Ray OK` : `X-Ray pending`;
+    const xrayLabel = state.xrayUploadedUtc ? "X-Ray OK" : "X-Ray pending";
     uiRefs.meta.textContent =
       `Status: ${state.status} · ${xrayLabel}\n` +
       `Conv: ${convId}\n` +
@@ -1229,32 +1277,43 @@
 
   if (typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand("Cavernize Mirror: Open Panel / Configure", () => {
+      mountUi();
       state.uiPanelOpen = true;
       state.uiConfigOpen = true;
+      if (uiRefs && uiRefs.inUrl) {
+        uiRefs.inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
+      }
       updateUi();
     });
     GM_registerMenuCommand("Cavernize Mirror: Run Sanitized X-Ray (Spike S2)", () => {
+      mountUi();
       state.uiPanelOpen = true;
+      updateUi();
       uploadXrayNow();
     });
     GM_registerMenuCommand("Cavernize Mirror: Force Sync Now", () => {
+      mountUi();
       syncNow(true);
     });
   }
 
   function startDomObserver() {
     mountUi();
-    if (!document.body) return;
+    const target = document.body || document.documentElement;
+    if (!target) return;
     const obs = new MutationObserver(() => {
+      if (!uiRefs || !uiRefs.host || !uiRefs.host.isConnected) {
+        mountUi();
+      }
       scheduleSync();
     });
-    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-    // Initial settle check for SPA hydration + auto X-Ray
+    obs.observe(target, { childList: true, subtree: true, characterData: true });
     setTimeout(() => {
+      mountUi();
       if (state.relayUrl && state.pairSecret && !state.paused) {
         syncNow(false);
       }
-    }, 3500);
+    }, 3000);
   }
 
   if (document.readyState === "loading") {
