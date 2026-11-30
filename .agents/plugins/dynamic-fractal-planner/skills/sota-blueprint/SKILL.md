@@ -12,8 +12,8 @@ description: >-
 > STYLE|lossless symbolic telegraphic EN ONLY (`!articles/copulas/filler`, ops `-> | && || ! w/ w/o`).
 > CLI|`python3 -B ~/.gemini/config/plugins/dynamic-fractal-planner/scripts/plan_tool.py blueprint <cmd>`
 
-<!--AUTO:START:sota-blueprint-domains:sha256=280ae05e0061-->
-AUTO_SSOT|plugin=v2.26.0|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-ops,security,software,ux-product|formats=mini,compact,full|ssot=scripts/domains.json
+<!--AUTO:START:sota-blueprint-domains:sha256=47bf0938d712-->
+AUTO_SSOT|plugin=v2.27.0|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-ops,security,software,ux-product|formats=mini,compact,full|ssot=scripts/domains.json
 <!--AUTO:END:sota-blueprint-domains-->
 
 ## Tiered Blueprint Formats (Right-Sized Ceremony & Token-Diet)

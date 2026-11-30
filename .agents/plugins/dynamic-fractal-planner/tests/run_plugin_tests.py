@@ -8157,9 +8157,10 @@ class TestW58HorizontalCubicleOrchestration(unittest.TestCase):
 
         canary = meta_governance.run_t0_mutation_canary()
         self.assertTrue(canary["ok"], canary)
-        self.assertEqual(canary["total"], 8)
+        self.assertEqual(canary["total"], 9)
         self.assertEqual(canary["kill_rate"], 1.0)
         self.assertIn("T0-WORKFLOW-AST-GUARD", [p["id"] for p in canary["probes"]])
+        self.assertIn("T0-AISTUDIO-SHIP-GATE", [p["id"] for p in canary["probes"]])
 
 
 class TestW62HooklessCompatLayer(unittest.TestCase):
@@ -8360,6 +8361,211 @@ class TestW62HooklessCompatLayer(unittest.TestCase):
             self.assertIn("ADVERSARIAL_SELF_REVIEW|mode=single_thread_cold_pass", cli_post.stdout)
             self.assertIn("EVOLVE_SCOPE|", cli_post.stdout)
             self.assertIn("omni_agent.py ship", cli_post.stdout)
+
+
+class TestW63AiStudioStructuralParityV2(unittest.TestCase):
+    """Tests for v2.27.0 W63 AI Studio Real-Time Guard Daemon, DO Hook-State Mirror & Hard Ship Gate."""
+
+    def test_qas_q1_zero_bypass_guard_secret_quarantine_and_status_file(self) -> None:
+        import aistudio_guard_core
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True)
+            (repo / "Cavern").mkdir(parents=True)
+            profile = {
+                "schema_version": 5,
+                "planner_mode": "lean",
+                "diff_rules": [
+                    {
+                        "path_regex": r"^Cavern/.*\.cs$",
+                        "forbid_regex": r"\bis\s+not\b",
+                        "severity": "fail",
+                        "message": "C# 8.0 violation: 'is not' forbidden in netstandard2.1.",
+                    }
+                ],
+            }
+            (repo / ".agents" / "planner_profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            status_file = Path(state_td) / ".dfp_guard_status.json"
+            env = {
+                "AI_STUDIO": "1",
+                "DFP_AISTUDIO_STATE_DIR": state_td,
+                "DFP_GUARD_STATUS_PATH": str(status_file),
+            }
+
+            tok = "ghp_" + ("A" * 36)
+            (repo / "Cavern" / "Bad.cs").write_text(
+                f"public class Bad {{\n    public string Key = \"{tok}\";\n    public bool Check(object x) => x is not null;\n}}\n",
+                encoding="utf-8",
+            )
+            res = aistudio_guard_core.evaluate_file_guards(
+                repo,
+                ["Cavern/Bad.cs"],
+                profile=profile,
+                env=env,
+                update_state=True,
+                write_status_file=True,
+                sync_do=False,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "FAIL")
+            self.assertTrue(res["quarantine_auto_mirror"])
+            self.assertFalse(res["secret_mirrored"])
+            self.assertTrue(any("SECRET_SHIELD" in f for f in res["fails"]), res["fails"])
+            self.assertTrue(any("C# 8.0 violation" in f for f in res["fails"]), res["fails"])
+            self.assertTrue(status_file.is_file())
+            st_json = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(st_json["status"], "FAIL")
+            self.assertTrue(st_json["quarantine_auto_mirror"])
+            self.assertFalse(st_json["secret_mirrored"])
+
+            piggy = aistudio_guard_core.format_cli_piggyback_lines(repo, env=env)
+            self.assertTrue(any("GUARD_ALERT|" in ln for ln in piggy), piggy)
+
+    def test_qas_q2_github_head_sha_diff_and_do_hook_state_inheritance(self) -> None:
+        import aistudio_guard_core
+        import hookless_compat
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents" / "docs").mkdir(parents=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            (repo / ".agents" / "docs" / "EXTRA_REQUESTS.md").write_text(
+                "# Extra Requests\n## Pending Extra Requests\n(No pending requests.)\n",
+                encoding="utf-8",
+            )
+            (repo / "keep.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "mod.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+
+            env = {
+                "AI_STUDIO": "1",
+                "DFP_TURN_STATE_DIR": str(Path(state_td) / "turn"),
+                "DFP_AISTUDIO_STATE_DIR": str(Path(state_td) / "aistudio"),
+                "DFP_GUARD_STATUS_PATH": str(Path(state_td) / "status.json"),
+            }
+            # Seed GitHub HEAD SHA cache before editing (simulating live_sync_watcher / flight_recorder cache)
+            head_blobs = {
+                ".agents/planner_profile.json": (
+                    aistudio_guard_core.git_blob_sha1((repo / ".agents" / "planner_profile.json").read_bytes()),
+                    "100644",
+                ),
+                ".agents/docs/EXTRA_REQUESTS.md": (
+                    aistudio_guard_core.git_blob_sha1((repo / ".agents" / "docs" / "EXTRA_REQUESTS.md").read_bytes()),
+                    "100644",
+                ),
+                "keep.py": (aistudio_guard_core.git_blob_sha1(b"x = 1\n"), "100644"),
+                "mod.py": (aistudio_guard_core.git_blob_sha1(b"def run():\n    return 1\n"), "100644"),
+                "removed.py": (aistudio_guard_core.git_blob_sha1(b"old = True\n"), "100644"),
+            }
+            aistudio_guard_core.save_github_head_blobs_cache(
+                repo,
+                head_blobs,
+                head_sha="1234567890abcdef" * 2 + "12345678",
+                env=env,
+            )
+
+            # Mutate files WITHOUT running preflight (so /tmp turn snapshot is absent)
+            (repo / "mod.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+            (repo / "added.py").write_text("y = 3\n", encoding="utf-8")
+
+            diff = hookless_compat.compute_turn_diff(repo, env=env)
+            self.assertTrue(diff["snapshot_present"])
+            self.assertEqual(diff["diff_source"], "github_head_sha")
+            self.assertEqual(diff["created"], ["added.py"])
+            self.assertEqual(diff["modified"], ["mod.py"])
+            self.assertEqual(diff["deleted"], ["removed.py"])
+
+            post = hookless_compat.run_postflight(
+                repo,
+                skip_blueprint=True,
+                do_sync=False,
+                run_plugin_tests_flag=False,
+                env=env,
+            )
+            self.assertTrue(post["ok"], post["fails"])
+            self.assertFalse(any("SNAPSHOT_MISSING|" in w for w in post["warns"]), post["warns"])
+
+            # Verify DO hook-state mirror across container wipe / account switch
+            do_cloud_store: dict[str, Any] = {}
+
+            def _mock_do_push(st: dict[str, Any]) -> bool:
+                do_cloud_store["state"] = json.loads(json.dumps(st))
+                return True
+
+            def _mock_do_pull() -> dict[str, Any] | None:
+                return do_cloud_store.get("state")
+
+            st_a = aistudio_guard_core.load_aistudio_state(repo, env=env)
+            st_a["file_edit_counts"] = {"Cavern/Audio.cs": 4}
+            st_a["needs_build"] = True
+            st_a["session_injected_keys"] = ["LESSON_1", "HOST_BOOT"]
+            aistudio_guard_core.save_aistudio_state(
+                repo,
+                st_a,
+                env=env,
+                sync_do=True,
+                do_push_fn=_mock_do_push,
+            )
+
+            # Wipe local /tmp state completely (Account B fresh container)
+            local_st_file = aistudio_guard_core._state_file_path(repo, env)
+            if local_st_file.is_file():
+                local_st_file.unlink()
+
+            st_b = aistudio_guard_core.load_aistudio_state(
+                repo,
+                env=env,
+                sync_do=True,
+                do_pull_fn=_mock_do_pull,
+            )
+            self.assertEqual(st_b["file_edit_counts"].get("Cavern/Audio.cs"), 4)
+            self.assertTrue(st_b["needs_build"])
+            self.assertIn("LESSON_1", st_b["session_injected_keys"])
+            piggy_b = aistudio_guard_core.format_cli_piggyback_lines(repo, state=st_b, env=env)
+            self.assertTrue(any("CIRCUIT_BREAKER|" in ln for ln in piggy_b), piggy_b)
+
+    def test_plan_tool_map_read_symbol_and_exec_rewrites(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            sample = repo / "sample_mod.py"
+            sample.write_text(
+                "class Engine:\n    def start(self):\n        return 'started'\n\ndef compute_gain(db: float) -> float:\n    return db * 2.0\n",
+                encoding="utf-8",
+            )
+            env = {"AI_STUDIO": "1", "DFP_AISTUDIO_STATE_DIR": state_td}
+
+            r_map = run_script("plan_tool.py", ["--workspace", str(repo), "map", "sample_mod.py"], cwd=repo, env_extra=env)
+            self.assertEqual(r_map.returncode, 0, r_map.stdout + r_map.stderr)
+            self.assertIn("[SYMBOL_MAP]", r_map.stdout)
+            self.assertIn("compute_gain", r_map.stdout)
+
+            r_read = run_script(
+                "plan_tool.py",
+                ["--workspace", str(repo), "read", "sample_mod.py", "--symbol", "compute_gain"],
+                cwd=repo,
+                env_extra=env,
+            )
+            self.assertEqual(r_read.returncode, 0, r_read.stdout + r_read.stderr)
+            self.assertIn("READ_SLICE|file=sample_mod.py", r_read.stdout)
+            self.assertIn("return db * 2.0", r_read.stdout)
+
+            r_exec = run_script(
+                "plan_tool.py",
+                ["--workspace", str(repo), "exec", "python3 -c \"print('EXEC_OK')\""],
+                cwd=repo,
+                env_extra=env,
+            )
+            self.assertEqual(r_exec.returncode, 0, r_exec.stdout + r_exec.stderr)
+            self.assertIn("EXEC_OK", r_exec.stdout)
+            self.assertIn("-B", r_exec.stderr)
 
 
 def _stamp_plugin_tests_passed() -> None:

@@ -51,6 +51,7 @@ for _p in (str(SCRIPTS_DIR), str(HOOKS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import aistudio_guard_core  # noqa: E402
 import blueprint_engine  # noqa: E402
 import blueprint_hub  # noqa: E402
 import coherence_engine  # noqa: E402
@@ -58,6 +59,7 @@ import complexity_triage  # noqa: E402
 import host_context  # noqa: E402
 import meta_governance  # noqa: E402
 import qa_gate  # noqa: E402
+import repo_map  # noqa: E402
 import self_evolve  # noqa: E402
 import token_governor  # noqa: E402
 import verify_universal  # noqa: E402
@@ -343,7 +345,7 @@ def compute_turn_diff(
     env: Mapping[str, str] | None = None,
     prefer_snapshot: bool = False,
 ) -> dict[str, Any]:
-    """Compute exact 3-way turn delta & added-line hunks via git OR gitless turn snapshot."""
+    """Compute exact 3-way turn delta & added-line hunks via git, gitless turn snapshot, or GitHub-HEAD SHA cache."""
     repo_root = Path(repo).resolve()
     if (repo_root / ".git").exists() and not prefer_snapshot:
         return _compute_git_turn_diff(repo_root)
@@ -353,6 +355,9 @@ def compute_turn_diff(
     snap_file = state_dir / "snapshot.json"
     blobs_dir = state_dir / "blobs"
     if not snap_file.is_file():
+        gh_diff = aistudio_guard_core.compute_github_head_diff(repo_root, env=env)
+        if gh_diff is not None:
+            return gh_diff
         return {
             "snapshot_present": False,
             "diff_source": "fallback_no_snapshot",
@@ -370,6 +375,9 @@ def compute_turn_diff(
         snap_data = json.loads(snap_file.read_text(encoding="utf-8"))
         baseline: dict[str, dict[str, Any]] = snap_data.get("files") if isinstance(snap_data.get("files"), dict) else {}
     except Exception:
+        gh_diff = aistudio_guard_core.compute_github_head_diff(repo_root, env=env)
+        if gh_diff is not None:
+            return gh_diff
         return {
             "snapshot_present": False,
             "diff_source": "fallback_corrupt_snapshot",
@@ -498,6 +506,39 @@ def _extract_domain_lessons(repo: Path, domains: list[str], max_items: int = 4) 
     return (matched or fallback)[:max_items]
 
 
+def _extract_prompt_large_files_map(repo_root: Path, prompt: str, profile: dict[str, Any]) -> list[str]:
+    """Emit compact [LARGE_FILES_MAP] hints when prompt references large/monolith files (>=400L)."""
+    if not prompt:
+        return []
+    candidates: list[str] = []
+    cw = profile.get("code_weight_limits")
+    if isinstance(cw, dict) and isinstance(cw.get("monolith_baseline"), dict):
+        for rel in cw["monolith_baseline"]:
+            if Path(rel).name.lower() in prompt.lower() or rel.lower() in prompt.lower():
+                candidates.append(str(rel))
+    for m in re.finditer(r"([A-Za-z0-9_./-]+\.(?:py|cs|c|cpp|mjs|js|ts|tsx))", prompt):
+        tok = m.group(1).strip().lstrip("./")
+        if (repo_root / tok).is_file() and tok not in candidates:
+            candidates.append(tok)
+    lines: list[str] = []
+    for rel in candidates[:2]:
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        try:
+            text = full.read_text(encoding="utf-8", errors="ignore")
+            total_lines = len(text.splitlines())
+            if total_lines < 400:
+                continue
+            syms = repo_map.extract_file_symbols(full, max_symbols=10)
+            lines.append(
+                f"[LARGE_FILES_MAP] {rel} ({total_lines}L): {', '.join(syms[:8])} -> use `plan_tool.py map {rel}` or `plan_tool.py read {rel} --symbol <Name>`"
+            )
+        except OSError:
+            continue
+    return lines
+
+
 def run_preflight(
     repo: Path,
     *,
@@ -546,6 +587,17 @@ def run_preflight(
     extra_rel, pending_extra = get_pending_extra_requests(repo_root, prof)
     lessons = _extract_domain_lessons(repo_root, domains, max_items=3)
 
+    # Persistent AI Studio hook state & session_injected_keys dedup (W63.1)
+    ai_state = aistudio_guard_core.load_aistudio_state(repo_root, env=env)
+    ai_state["turn_count"] = int(ai_state.get("turn_count") or 0) + 1
+    injected = set(ai_state.get("session_injected_keys") or [])
+    dom_key = f"lessons:{','.join(sorted(domains[:3]))}"
+    already_injected_lessons = dom_key in injected
+    injected.add(dom_key)
+    injected.add("adapt_header")
+    ai_state["session_injected_keys"] = sorted(injected)
+    aistudio_guard_core.save_aistudio_state(repo_root, ai_state, env=env, sync_do=False)
+
     if caps["has_native_hooks"] and caps["has_subagents"]:
         adapt_line = "ADAPT|hooks=native|subagents=native|rail=optional_parity"
     else:
@@ -560,15 +612,20 @@ def run_preflight(
 
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
     lines = [
-        f"PREFLIGHT|OK|host={host['host_id']}|mode={host['execution_mode']}|git={int(caps['has_git'])}|snap_files={snap['files_indexed']}|ms={elapsed_ms}",
+        f"PREFLIGHT|OK|host={host['host_id']}|mode={host['execution_mode']}|git={int(caps['has_git'])}|snap_files={snap['files_indexed']}|turn={ai_state['turn_count']}|ms={elapsed_ms}",
         f"TRIAGE|tier=T{tier}({triage.get('tier_name', '')})|domains={','.join(domains[:4])}|read_only={int(bool(triage.get('is_read_only')))}",
         bp_line,
-        adapt_line,
     ]
+    if not already_injected_lessons:
+        lines.append(adapt_line)
     if pending_extra:
         lines.append(f"EXTRA_REQUESTS|PENDING={len(pending_extra)}|{extra_rel}|first={pending_extra[0][:80]}")
-    for idx, lsn in enumerate(lessons, 1):
-        lines.append(f"LESSON_{idx}|{lsn}")
+    if not already_injected_lessons:
+        for idx, lsn in enumerate(lessons, 1):
+            lines.append(f"LESSON_{idx}|{lsn}")
+    large_map_lines = _extract_prompt_large_files_map(repo_root, clean_prompt, prof)
+    lines.extend(large_map_lines)
+    lines.extend(aistudio_guard_core.format_cli_piggyback_lines(repo_root, env=env, max_lines=3))
     lines.append(
         "NEXT|1.Author/lint BP_*.md (>=85/100) if required -> 2.Edit -> 3.Run `plan_tool.py postflight` -> 4.Ship"
     )
@@ -578,6 +635,8 @@ def run_preflight(
         "elapsed_ms": elapsed_ms,
         "host": host,
         "snapshot": snap,
+        "turn_count": ai_state["turn_count"],
+        "deduped_lessons": already_injected_lessons,
         "triage": {
             "tier": tier,
             "tier_name": triage.get("tier_name", ""),
@@ -592,6 +651,7 @@ def run_preflight(
         },
         "pending_extra_requests": pending_extra,
         "lessons": lessons,
+        "large_files_map": large_map_lines,
         "lines": lines,
     }
 
@@ -798,6 +858,40 @@ def run_postflight(
     fails.extend(v_fails)
     warns.extend(v_warns)
 
+    # W63.1 Real-time File Guard parity evaluation (secret quarantine, C# 8.0, W^X, ratchet, wiring)
+    # When exact added_lines hunks are known from turn snapshot / undo baseline, construct prior_texts
+    # so shift-left diff_rules check ONLY newly added lines (never legacy untouched lines).
+    prior_texts_for_guard: dict[str, str] = {}
+    if diff.get("snapshot_present") and isinstance(diff.get("added_lines"), dict):
+        for rel in changed_files:
+            full = repo_root / rel
+            if not full.is_file() or rel in (diff.get("created") or []):
+                continue
+            try:
+                cur_lines = full.read_text(encoding="utf-8", errors="ignore").splitlines()
+                added_line_nums = {no for no, _ in (diff["added_lines"].get(rel) or [])}
+                unchanged_lines = [ln for idx, ln in enumerate(cur_lines, start=1) if idx not in added_line_nums]
+                prior_texts_for_guard[rel] = "\n".join(unchanged_lines)
+            except OSError:
+                pass
+
+    guard_res = aistudio_guard_core.evaluate_file_guards(
+        repo_root,
+        changed_files,
+        deleted_files=diff["deleted"],
+        prior_texts=prior_texts_for_guard,
+        env=env,
+        profile=prof,
+        update_state=True,
+        sync_do=False,
+    )
+    for gf in guard_res.get("fails") or []:
+        if gf not in fails:
+            fails.append(f"FILE_GUARD|{gf}")
+    for gw in guard_res.get("warns") or []:
+        if gw not in warns:
+            warns.append(f"FILE_GUARD|{gw}")
+
     bp_gate = _check_blueprint_first_gate(
         repo_root,
         changed_files,
@@ -844,6 +938,16 @@ def run_postflight(
     ):
         with contextlib.redirect_stdout(io.StringIO()):
             plugin_tests_ran = verify_universal.run_plugin_tests(plugin_root, fails, fast=True)
+
+    if not fails:
+        aistudio_guard_core.clear_guard_verification_flags(
+            repo_root,
+            cleared_verify=True,
+            cleared_build=built,
+            cleared_plugin_tests=plugin_tests_ran,
+            env=env,
+            sync_do=False,
+        )
 
     evolve_info = self_evolve.classify_improvement(eff_prompt or summary or "workspace edit", files=changed_files)
 
@@ -909,6 +1013,7 @@ def run_postflight(
         "audited_files": len(audited_files),
         "synced": synced,
         "blueprint_gate": bp_gate,
+        "guard": guard_res,
         "co_evolve": co_evo,
         "gov_summary": gov["summary"],
         "token_summary": tok["summary"],

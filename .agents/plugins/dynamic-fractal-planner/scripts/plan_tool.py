@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1161,6 +1162,159 @@ def cmd_hookless_compat(args: argparse.Namespace, ws_root: Path) -> int:
     return hookless_compat.main(sub_argv)
 
 
+def cmd_map(args: argparse.Namespace, ws_root: Path) -> int:
+    """Emit compact [SYMBOL_MAP] index for a large file (`planner_state.extract_symbol_map`)."""
+    from planner_state import extract_symbol_map  # noqa: E402
+
+    raw_path = str(args.file or "").strip()
+    p = Path(raw_path)
+    full = p.resolve() if p.is_absolute() else (ws_root / raw_path).resolve()
+    if not full.is_file():
+        print(f"ERROR|File not found: {raw_path}", file=sys.stderr)
+        return 1
+    text = full.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
+    sym_map = extract_symbol_map(lines, full.suffix.lower(), max_entries=int(args.max_entries or 65))
+    try:
+        rel = full.relative_to(ws_root).as_posix()
+    except ValueError:
+        rel = str(full)
+    print(f"[SYMBOL_MAP] {rel} ({len(lines)}L):")
+    if sym_map:
+        print("\n".join(sym_map) if isinstance(sym_map, list) else str(sym_map))
+    else:
+        print("  (no top-level symbols matched; use `plan_tool.py read <file> --start 1 --end 250`)")
+    return 0
+
+
+def cmd_read(args: argparse.Namespace, ws_root: Path) -> int:
+    """Bounded symbol/slice reader (`<=250L`) enforcing archive & monolith read diet on hookless hosts."""
+    import re
+    from planner_state import extract_symbol_map  # noqa: E402
+
+    raw_path = str(args.file or "").strip()
+    p = Path(raw_path)
+    full = p.resolve() if p.is_absolute() else (ws_root / raw_path).resolve()
+    if not full.is_file():
+        print(f"ERROR|File not found: {raw_path}", file=sys.stderr)
+        return 1
+    try:
+        rel = full.relative_to(ws_root).as_posix()
+    except ValueError:
+        rel = str(full)
+    text = full.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
+    total = len(lines)
+    max_cap = 120 if ("/archive/" in f"/{rel}" or rel.startswith(".agents/docs/archive/")) else 250
+
+    sym = str(getattr(args, "symbol", "") or "").strip()
+    start_ln = int(getattr(args, "start", 0) or 0)
+    end_ln = int(getattr(args, "end", 0) or 0)
+
+    if sym:
+        pat = re.compile(rf"\b(?:def|class|function|void|int|string|bool|Task|public|private|internal|protected|static|async)\b[^\n]*\b{re.escape(sym)}\b|\b{re.escape(sym)}\s*\(")
+        hit_idx = -1
+        for idx, ln in enumerate(lines):
+            if pat.search(ln):
+                hit_idx = idx + 1
+                break
+        if hit_idx < 0:
+            for idx, ln in enumerate(lines):
+                if sym in ln:
+                    hit_idx = idx + 1
+                    break
+        if hit_idx < 0:
+            print(f"ERROR|Symbol `{sym}` not found in {rel} ({total}L).", file=sys.stderr)
+            return 1
+        start_ln = max(1, hit_idx - 2)
+        end_ln = min(total, start_ln + min(max_cap, int(getattr(args, "max_lines", 120) or 120)) - 1)
+    else:
+        if start_ln <= 0:
+            if total > 400 and end_ln <= 0:
+                sym_map = extract_symbol_map(lines, full.suffix.lower(), max_entries=55)
+                print(
+                    f"[READ_DIET] {rel} has {total}L (>400L). Showing [SYMBOL_MAP] + L1..{min(total, 120)} (pass --symbol <Name> or --start/--end <= {max_cap}L):"
+                )
+                if sym_map:
+                    print("\n".join(sym_map) if isinstance(sym_map, list) else str(sym_map))
+                start_ln = 1
+                end_ln = min(total, 120)
+            else:
+                start_ln = 1
+        if end_ln <= 0 or (end_ln - start_ln + 1) > max_cap:
+            end_ln = min(total, start_ln + max_cap - 1)
+
+    start_ln = max(1, min(total, start_ln)) if total > 0 else 1
+    end_ln = max(start_ln, min(total, end_ln)) if total > 0 else 1
+    print(f"READ_SLICE|file={rel}|lines={start_ln}..{end_ln}/{total}")
+    for idx in range(start_ln, end_ln + 1):
+        print(f"{idx}: {lines[idx - 1]}")
+    return 0
+
+
+def cmd_exec(args: argparse.Namespace, ws_root: Path) -> int:
+    """Execute shell command with planner_guard_command rewrites, TERMINAL DIET, Circuit Breaker, and CLI piggyback."""
+    import aistudio_guard_core  # noqa: E402
+    import planner_guard_command as pgc  # noqa: E402
+
+    raw_parts = list(args.cmd_parts or [])
+    if raw_parts and raw_parts[0] == "--":
+        raw_parts = raw_parts[1:]
+    raw_cmd = " ".join(raw_parts).strip()
+    if not raw_cmd:
+        print("ERROR|Provide command to execute after `plan_tool.py exec`.", file=sys.stderr)
+        return 2
+
+    # TERMINAL DIET check: block raw cat on >300L log files
+    m_cat = re.match(r"^\s*cat\s+([^\s|;&>]+)\s*$", raw_cmd)
+    if m_cat:
+        target_f = (ws_root / m_cat.group(1)).resolve()
+        if target_f.is_file() and target_f.suffix.lower() in (".log", ".txt", ".out", ".jsonl"):
+            try:
+                lcnt = len(target_f.read_text(encoding="utf-8", errors="ignore").splitlines())
+                if lcnt > 300:
+                    print(
+                        f"DENY|TERMINAL_DIET: `{m_cat.group(1)}` has {lcnt}L (>300L). Use `tail -n 80 {m_cat.group(1)}` or `grep -nE` instead of raw `cat`.",
+                        file=sys.stderr,
+                    )
+                    return 2
+            except OSError:
+                pass
+
+    rewritten = pgc._inject_dotnet_minimal(raw_cmd) or raw_cmd
+    rewritten = pgc._inject_pytest_quiet(rewritten) or rewritten
+    rewritten = pgc._inject_plugin_tests_fast(rewritten) or rewritten
+    if re.search(r"\bpython3?\s+(?!-B\b)", rewritten):
+        rewritten = re.sub(r"\b(python3?)\s+(?!-B\b)", r"\1 -B ", rewritten, count=1)
+    if rewritten != raw_cmd:
+        print(f"[EXEC_REWRITE] {rewritten}", file=sys.stderr)
+
+    res = subprocess.run(rewritten, cwd=str(ws_root), shell=True, capture_output=True, text=True, check=False)
+    if res.stdout:
+        sys.stdout.write(res.stdout)
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    ai_state = aistudio_guard_core.load_aistudio_state(ws_root)
+    cmd_sig = rewritten[:120]
+    if res.returncode != 0:
+        if ai_state.get("last_failed_cmd") == cmd_sig:
+            ai_state["same_cmd_fails"] = int(ai_state.get("same_cmd_fails") or 0) + 1
+        else:
+            ai_state["last_failed_cmd"] = cmd_sig
+            ai_state["same_cmd_fails"] = 1
+    else:
+        if ai_state.get("last_failed_cmd") == cmd_sig:
+            ai_state["same_cmd_fails"] = 0
+            ai_state["last_failed_cmd"] = ""
+    aistudio_guard_core.save_aistudio_state(ws_root, ai_state, sync_do=False)
+    if int(ai_state.get("same_cmd_fails") or 0) >= 2:
+        aistudio_guard_core.evaluate_file_guards(ws_root, [], update_state=True, sync_do=False)
+    piggy = aistudio_guard_core.format_cli_piggyback_lines(ws_root, max_lines=5)
+    if piggy:
+        print("\n".join(piggy), file=sys.stderr)
+    return int(res.returncode)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Universal Dynamic Fractal Plan Engine & Project Bootstrapper.")
     parser.add_argument("--dir", default=None, help="Artifact directory override.")
@@ -1384,6 +1538,20 @@ def main() -> None:
     p_post.add_argument("--prefer-snapshot", action="store_true")
     p_post.add_argument("--json", action="store_true")
 
+    p_map = sub.add_parser("map", help="Print compact [SYMBOL_MAP] line-number index for a large file.")
+    p_map.add_argument("file")
+    p_map.add_argument("--max-entries", type=int, default=65)
+
+    p_read = sub.add_parser("read", help="Read a symbol body or bounded <=250L slice from a file (Read-Diet helper).")
+    p_read.add_argument("file")
+    p_read.add_argument("--symbol", default="", help="Target function/class/method symbol name")
+    p_read.add_argument("--start", type=int, default=0)
+    p_read.add_argument("--end", type=int, default=0)
+    p_read.add_argument("--max-lines", type=int, default=120)
+
+    p_exec = sub.add_parser("exec", help="Execute command with TERMINAL DIET rewrites, Circuit Breaker tracking & guard alerts.")
+    p_exec.add_argument("cmd_parts", nargs=argparse.REMAINDER)
+
     args = parser.parse_args()
     ws_root = resolve_workspace_root(args.workspace)
     if args.cmd == "triage":
@@ -1433,6 +1601,12 @@ def main() -> None:
         raise SystemExit(cmd_host(args, ws_root))
     if args.cmd in ("preflight", "postflight"):
         raise SystemExit(cmd_hookless_compat(args, ws_root))
+    if args.cmd == "map":
+        raise SystemExit(cmd_map(args, ws_root))
+    if args.cmd == "read":
+        raise SystemExit(cmd_read(args, ws_root))
+    if args.cmd == "exec":
+        raise SystemExit(cmd_exec(args, ws_root))
 
     art_dir = resolve_artifact_dir(args.dir)
     if args.cmd == "init":

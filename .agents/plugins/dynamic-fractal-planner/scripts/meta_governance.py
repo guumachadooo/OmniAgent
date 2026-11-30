@@ -258,6 +258,32 @@ def run_t0_mutation_canary(repo: Path | None = None) -> dict[str, Any]:
         ok = bool(d1 and d2 and d3)
         return ok, f"missing_model={bool(d1)},shell_true={bool(d2)},parallel_heavy={bool(d3)}"
 
+    def _p_aistudio_ship_gate() -> tuple[bool, str]:
+        import aistudio_guard_core as agc  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_aistudio_ship_canary")
+        tok = "ghp_" + "Z9y8X7w6V5u4T3s2R1q01234"
+        bad_cs = f"namespace Cavern {{ class Demo {{ string K = \"{tok}\"; bool F(object x) => x is not null; }} }}\n"
+        synth_prof = {
+            "diff_rules": [
+                {
+                    "path_regex": r"^Cavern/.*\.cs$",
+                    "forbid_regex": r"\bis\s+not\b",
+                    "severity": "fail",
+                    "message": "C# 8.0 violation: 'is not' forbidden in netstandard2.1.",
+                }
+            ]
+        }
+        ev = agc.evaluate_single_file_guard(
+            fake_repo,
+            "Cavern/Demo.cs",
+            new_text=bad_cs,
+            old_text="namespace Cavern { class Demo {} }\n",
+            profile=synth_prof,
+        )
+        ok = (not ev["ok"]) and bool(ev["secret_hits"]) and any("C# 8.0" in f for f in ev["fails"])
+        return ok, f"ok={ev['ok']},secrets={len(ev['secret_hits'])},fails={len(ev['fails'])}"
+
     _run("T0-SECRETS-TOKEN", _p_secret)
     _run("T0-MERGE-CONFLICT", _p_conflict)
     _run("T0-ENV-KEYFILE", _p_env_keyfile)
@@ -266,6 +292,7 @@ def run_t0_mutation_canary(repo: Path | None = None) -> dict[str, Any]:
     _run("T0-ZERO-HIT-NO-DECAY", _p_t0_no_decay)
     _run("T0-TOKEN-BUDGET-GUARD", _p_token_budget_guard)
     _run("T0-WORKFLOW-AST-GUARD", _p_workflow_ast_guard)
+    _run("T0-AISTUDIO-SHIP-GATE", _p_aistudio_ship_gate)
 
     caught_n = sum(1 for p in probes if p["caught"])
     total_n = len(probes)
