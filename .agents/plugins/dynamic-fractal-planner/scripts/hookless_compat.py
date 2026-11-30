@@ -945,6 +945,7 @@ def run_postflight(
             cleared_verify=True,
             cleared_build=built,
             cleared_plugin_tests=plugin_tests_ran,
+            reset_turn_counts=True,
             env=env,
             sync_do=False,
         )
