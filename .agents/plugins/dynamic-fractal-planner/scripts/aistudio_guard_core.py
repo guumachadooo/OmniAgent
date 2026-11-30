@@ -300,7 +300,11 @@ def push_hook_state_to_do(
             )
         }
         env_box = proto.encrypt_envelope(secret, "fr:hook_state", {"hookState": compact_state})
-        headers = proto.build_headers(admin)
+        headers = (
+            proto.build_headers(admin)
+            if hasattr(proto, "build_headers")
+            else proto.derive_agent_headers(secret, channel="termux", admin_key=admin)
+        )
         st, resp = proto.http_json(
             "POST",
             f"{relay}/v1/flight-recorder/save",
@@ -335,7 +339,11 @@ def pull_hook_state_from_do(
         if not auth:
             return None
         relay, secret, admin = auth
-        headers = proto.build_headers(admin)
+        headers = (
+            proto.build_headers(admin)
+            if hasattr(proto, "build_headers")
+            else proto.derive_agent_headers(secret, channel="termux", admin_key=admin)
+        )
         st, resp = proto.http_json("GET", f"{relay}/v1/flight-recorder/latest?lane=hook_state", headers, timeout=3)
         if st >= 400 or not isinstance(resp, dict) or not resp.get("ok") or not resp.get("envelope"):
             return None
