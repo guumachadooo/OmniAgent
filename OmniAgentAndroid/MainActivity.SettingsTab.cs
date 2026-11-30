@@ -22,6 +22,7 @@ public sealed partial class MainActivity {
     TextView batteryChipTv;
     TextView designSyncInfoTv;
     OneUiSwitch alwaysOnSwitch;
+    OneUiSwitch keepTermuxSwitch;
     OneUiSwitch smartKnockSwitch;
     OneUiSwitch autoUpdateSwitch;
     TextView updateCurrentTv;
@@ -134,6 +135,30 @@ public sealed partial class MainActivity {
             });
         alwaysOnSwitch = aoSw;
         resCard.AddView(aoRow);
+
+        (LinearLayout ktRow, OneUiSwitch ktSw) = MakeSwitchRow(
+            S["SettingsKeepTermuxSwitch"],
+            S["SettingsKeepTermuxDesc"],
+            store.AutoKeepTermuxAlive,
+            isChecked => {
+                if (suppressSettingsEvents) {
+                    return;
+                }
+                store.AutoKeepTermuxAlive = isChecked;
+                if (isChecked) {
+                    if (!OmniAgentForegroundService.HasTermuxPermission(this)) {
+                        ShowToast(S["TermuxPermissionNeededToast"]);
+                        RequestPermissions([OmniAgentForegroundService.TermuxRunCommandPermission], ReqTermuxRunCommand);
+                    } else {
+                        Context appCtx = ApplicationContext ?? this;
+                        _ = Task.Run(() => OmniAgentForegroundService.TriggerImmediateTermuxCheck(appCtx));
+                    }
+                }
+                OmniSettingsStore.AppendActivity("CFG", isChecked ? "Termux boot + keepalive watchdog enabled." : "Termux auto-keepalive disabled.");
+                RefreshBridgeTabState();
+            });
+        keepTermuxSwitch = ktSw;
+        resCard.AddView(ktRow);
 
         LinearLayout chipRow = MakeHRow();
         chipRow.SetPadding(0, Dp(8), 0, Dp(10));
@@ -356,6 +381,9 @@ public sealed partial class MainActivity {
 
             if (alwaysOnSwitch != null) {
                 alwaysOnSwitch.Checked = store.ServiceEnabled;
+            }
+            if (keepTermuxSwitch != null) {
+                keepTermuxSwitch.Checked = store.AutoKeepTermuxAlive;
             }
             if (smartKnockSwitch != null) {
                 smartKnockSwitch.Checked = store.SmartKnockEnabled;

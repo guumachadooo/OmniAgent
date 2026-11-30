@@ -98,9 +98,8 @@ public sealed class OmniWatchdogJobService : JobService {
     public override bool OnStartJob(JobParameters @params) {
         try {
             OmniSettingsStore store = new(this);
-            if (!store.ServiceEnabled ||
-                !store.HasPairSecret ||
-                !OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out _)) {
+            bool relayReady = store.HasPairSecret && OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out _);
+            if (!store.ServiceEnabled || (!relayReady && !store.AutoKeepTermuxAlive)) {
                 JobFinished(@params, false);
                 return false;
             }

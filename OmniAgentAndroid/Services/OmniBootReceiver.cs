@@ -31,9 +31,8 @@ public sealed class OmniBootReceiver : BroadcastReceiver {
         try {
             OmniSettingsStore store = new(context);
             bool forceWake = string.Equals(action, ActionWakeKnock, StringComparison.Ordinal);
-            if ((store.ServiceEnabled || forceWake) &&
-                store.HasPairSecret &&
-                OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out _)) {
+            bool relayReady = store.HasPairSecret && OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out _);
+            if ((store.ServiceEnabled || forceWake) && (relayReady || store.AutoKeepTermuxAlive)) {
                 Context appCtx = context.ApplicationContext ?? context;
                 OmniWatchdogJobService.Schedule(appCtx);
                 if (OmniAgentForegroundService.IsBatteryUnrestricted(appCtx)) {

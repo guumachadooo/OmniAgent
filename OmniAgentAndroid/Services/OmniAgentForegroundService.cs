@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text.Json;
 
 using Android.App;
@@ -64,10 +65,23 @@ public sealed class OmniAgentForegroundService : Service {
     static volatile int commandsHandled;
     static int activeLoopFlag;
     static volatile bool forceImmediateHeartbeat;
+    static volatile bool forceImmediateTermuxCheck;
+    static volatile bool termuxLoopbackAlive;
+    static volatile int termuxAutoResurrectCount;
     static string lastExitReason = "startup";
     public static bool IsRunning => isRunning;
     public static int CommandsHandled => commandsHandled;
+    public static bool TermuxLoopbackAlive => termuxLoopbackAlive;
+    public static int TermuxAutoResurrectCount => termuxAutoResurrectCount;
     public static event Action StateChanged;
+
+    /// <summary>Requests an immediate loopback health probe &amp; Termux auto-revive check on the active service loop.</summary>
+    public static void TriggerImmediateTermuxCheck(Context context = null) {
+        forceImmediateTermuxCheck = true;
+        if (context != null && !isRunning) {
+            EnsureAlwaysOn(context);
+        }
+    }
 
     readonly IBinder binder;
     CancellationTokenSource cts;
@@ -108,7 +122,8 @@ public sealed class OmniAgentForegroundService : Service {
         }
         Context appCtx = context.ApplicationContext ?? context;
         OmniSettingsStore store = new(appCtx);
-        if (!store.ServiceEnabled || !store.HasPairSecret || !OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out _)) {
+        bool relayReady = store.HasPairSecret && OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out _);
+        if (!store.ServiceEnabled || (!relayReady && !store.AutoKeepTermuxAlive)) {
             return false;
         }
         OmniWatchdogJobService.Schedule(appCtx);
@@ -120,6 +135,8 @@ public sealed class OmniAgentForegroundService : Service {
             }
         } else if (!isRunning) {
             Start(appCtx);
+        } else if (store.AutoKeepTermuxAlive) {
+            forceImmediateTermuxCheck = true;
         }
         return true;
     }
@@ -326,6 +343,10 @@ public sealed class OmniAgentForegroundService : Service {
 
         DateTime lastHb = DateTime.MinValue;
         DateTime lastHealthProbe = DateTime.MinValue;
+        DateTime lastTermuxCheck = DateTime.MinValue;
+        DateTime lastTermuxRevive = DateTime.MinValue;
+        int consecutiveTermuxFails = 0;
+        bool initialTermuxSettled = false;
         int heartbeatSec = 180;
         int idleTicks = 0;
         try {
@@ -337,6 +358,25 @@ public sealed class OmniAgentForegroundService : Service {
                 if (!store.ServiceEnabled) {
                     break;
                 }
+
+                // Always-On Termux Boot + Background Watchdog (runs even before Wi-Fi/Relay is ready)
+                if (store.AutoKeepTermuxAlive) {
+                    if (!initialTermuxSettled && runSw.Elapsed.TotalSeconds < 3.0) {
+                        await Task.Delay(3_000, ct).ConfigureAwait(false);
+                    }
+                    bool due = !initialTermuxSettled ||
+                        forceImmediateTermuxCheck ||
+                        (DateTime.UtcNow - lastTermuxCheck).TotalSeconds >= 55;
+                    if (due) {
+                        bool isBootStart = !initialTermuxSettled;
+                        initialTermuxSettled = true;
+                        forceImmediateTermuxCheck = false;
+                        lastTermuxCheck = DateTime.UtcNow;
+                        (lastTermuxRevive, consecutiveTermuxFails) = await EnsureTermuxAliveIfNeededAsync(
+                            appCtx, store, isBootStart, lastTermuxRevive, consecutiveTermuxFails, ct).ConfigureAwait(false);
+                    }
+                }
+
                 string pairHex = store.LoadPairSecretHex();
                 if (string.IsNullOrEmpty(pairHex) || !OmniSettingsStore.TryNormalizeRelayUrl(store.RelayUrl, out string baseUrl)) {
                     await Task.Delay(12_000, ct).ConfigureAwait(false);
@@ -450,6 +490,9 @@ public sealed class OmniAgentForegroundService : Service {
                 apkInstaller = true,
                 termuxInstalled = IsPackageInstalled(context, "com.termux"),
                 termuxPermissionGranted = HasTermuxPermission(context),
+                autoKeepTermuxAlive = store.AutoKeepTermuxAlive,
+                termuxLoopbackAlive = termuxLoopbackAlive,
+                termuxAutoResurrectCount = termuxAutoResurrectCount,
                 cavernizeInstalled = IsPackageInstalled(context, "hu.sbence.cavern.cavernize"),
                 cavernizeSignatureMatch = CavernizeIpcBridgeClient.IsSignatureVerified(context)
             },
@@ -897,17 +940,35 @@ public sealed class OmniAgentForegroundService : Service {
         // 3) Otherwise detaches proot-distro on the OUTSIDE via setsid -f while running the daemon
         //    in foreground inside Debian PRoot (preventing PRoot from exiting and killing child processes!).
         // Avoid spawning a duplicate PRoot daemon if loopback 127.0.0.1:47921 is already accepting connections.
-        string smartCmd =
-            $"export PATH=/data/data/com.termux/files/usr/bin:$PATH; " +
-            $"if (exec 3<>/dev/tcp/127.0.0.1/47921) 2>/dev/null; then exec 3>&-; exit 0; fi; " +
-            $"if [ -x '{safeCustom}' ]; then " +
-            $"setsid -f bash '{safeCustom}' >\"$HOME/.omni_agent_termux.log\" 2>&1 < /dev/null; " +
-            $"elif command -v proot-distro >/dev/null 2>&1; then " +
-            $"setsid -f /data/data/com.termux/files/usr/bin/proot-distro login debian --shared-tmp -- bash -lc " +
-            $"'if [ -x /root/.omni_agent/start.sh ]; then exec bash /root/.omni_agent/start.sh; " +
-            $"elif [ -f /root/.omni_agent/config.json ]; then exec python3 -B /root/.gemini/antigravity/scratch/Cavern/.agents/agent/omni_agent_daemon.py --config /root/.omni_agent/config.json; fi' " +
-            $">\"$HOME/.omni_agent_debian.log\" 2>&1 < /dev/null; " +
-            $"fi";
+        string smartCmd = $$"""
+            export PATH=/data/data/com.termux/files/usr/bin:$PATH
+            command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+            mkdir -p "$HOME/.omni_agent" 2>/dev/null || true
+            rm -f "$HOME/.omni_agent/stop.flag" 2>/dev/null || true
+            if (exec 3<>/dev/tcp/127.0.0.1/47921) 2>/dev/null; then exec 3>&-; exit 0; fi
+            if [ -f "$HOME/.omni_agent/watchdog.pid" ] && kill -0 "$(cat "$HOME/.omni_agent/watchdog.pid")" 2>/dev/null; then exit 0; fi
+            cat > "$HOME/.omni_agent/omni_watchdog.sh" << 'OMNI_WD_EOF'
+            #!/data/data/com.termux/files/usr/bin/bash
+            export PATH=/data/data/com.termux/files/usr/bin:$PATH
+            command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+            echo $$ > "$HOME/.omni_agent/watchdog.pid"
+            trap 'rm -f "$HOME/.omni_agent/watchdog.pid"' EXIT
+            while [ ! -f "$HOME/.omni_agent/stop.flag" ]; do
+              if (exec 3<>/dev/tcp/127.0.0.1/47921) 2>/dev/null; then exec 3>&-; sleep 15; continue; fi
+              if [ -x '{{safeCustom}}' ]; then
+                bash '{{safeCustom}}' || true
+              elif command -v proot-distro >/dev/null 2>&1; then
+                /data/data/com.termux/files/usr/bin/proot-distro login debian --shared-tmp -- bash -lc 'rm -f /root/.omni_agent/stop.flag 2>/dev/null || true; if [ -x /root/.omni_agent/start.sh ]; then exec bash /root/.omni_agent/start.sh; elif [ -f /root/.omni_agent/config.json ]; then exec python3 -B /root/.gemini/antigravity/scratch/Cavern/.agents/agent/omni_agent_daemon.py --config /root/.omni_agent/config.json; fi' || true
+              else
+                break
+              fi
+              [ -f "$HOME/.omni_agent/stop.flag" ] && break
+              sleep 4
+            done
+            OMNI_WD_EOF
+            chmod +x "$HOME/.omni_agent/omni_watchdog.sh"
+            setsid -f bash "$HOME/.omni_agent/omni_watchdog.sh" >"$HOME/.omni_agent_debian.log" 2>&1 < /dev/null
+            """;
 
         (bool ok, string msg) = LaunchTermuxCommand(context, "/data/data/com.termux/files/usr/bin/bash", ["-lc", smartCmd]);
         OmniLogger.Info("TERMUX", $"LaunchTermuxSmartDaemon ok={ok} msg={msg}");
@@ -919,6 +980,70 @@ public sealed class OmniAgentForegroundService : Service {
         bool extErr = msg.Contains("allow-external-apps", StringComparison.OrdinalIgnoreCase) ||
             msg.Contains("not allowed", StringComparison.OrdinalIgnoreCase);
         return (false, permErr, !permErr && extErr, msg);
+    }
+
+    static async Task<bool> ProbeTermuxLoopbackAsync(CancellationToken ct) {
+        try {
+            using TcpClient tcp = new();
+            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(1200);
+            await tcp.ConnectAsync("127.0.0.1", 47921, timeoutCts.Token).ConfigureAwait(false);
+            return tcp.Connected;
+        } catch {
+            return false;
+        }
+    }
+
+    static async Task<(DateTime lastReviveUtc, int consecutiveFails)> EnsureTermuxAliveIfNeededAsync(
+        Context appCtx,
+        OmniSettingsStore store,
+        bool isStartup,
+        DateTime lastReviveUtc,
+        int consecutiveFails,
+        CancellationToken ct) {
+        if (!IsPackageInstalled(appCtx, "com.termux") || !HasTermuxPermission(appCtx)) {
+            termuxLoopbackAlive = false;
+            return (lastReviveUtc, consecutiveFails);
+        }
+        bool alive = await ProbeTermuxLoopbackAsync(ct).ConfigureAwait(false);
+        bool stateChanged = termuxLoopbackAlive != alive;
+        termuxLoopbackAlive = alive;
+        if (alive) {
+            if (stateChanged) {
+                NotifyState();
+            }
+            return (lastReviveUtc, 0);
+        }
+        int cooldownSec = consecutiveFails switch {
+            0 => 55,
+            1 => 120,
+            2 => 240,
+            _ => 300,
+        };
+        if (lastReviveUtc != DateTime.MinValue && (DateTime.UtcNow - lastReviveUtc).TotalSeconds < cooldownSec) {
+            if (stateChanged) {
+                NotifyState();
+            }
+            return (lastReviveUtc, consecutiveFails);
+        }
+        (bool ok, _, _, string msg) = LaunchTermuxSmartDaemon(appCtx, store.TermuxStartScript);
+        DateTime now = DateTime.UtcNow;
+        if (ok) {
+            Interlocked.Increment(ref termuxAutoResurrectCount);
+            OmniSettingsStore.AppendActivity(
+                "TERMUX",
+                isStartup
+                    ? "Auto-starting Termux/Debian daemon on boot/startup."
+                    : $"Termux loopback offline — auto-reviving daemon (#{termuxAutoResurrectCount}).");
+            NotifyState();
+            return (now, consecutiveFails + 1);
+        }
+        OmniLogger.Warn("TERMUX", $"Auto-revive failed (attempt {consecutiveFails + 1}): {msg}");
+        if (consecutiveFails == 0) {
+            OmniSettingsStore.AppendActivity("TERMUX", $"Auto-revive blocked: {msg}");
+        }
+        NotifyState();
+        return (now, consecutiveFails + 1);
     }
 
     public static (bool ok, string message) LaunchTermuxCommand(Context context, string executablePath, string[] arguments) {

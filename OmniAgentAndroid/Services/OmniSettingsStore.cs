@@ -62,6 +62,12 @@ public sealed class OmniSettingsStore {
         set => prefs.Edit().PutBoolean("service_enabled", value).Apply();
     }
 
+    /// <summary>Defaults to true so OmniAgent auto-starts Termux/Debian on boot and revives it whenever loopback drops.</summary>
+    public bool AutoKeepTermuxAlive {
+        get => prefs.GetBoolean("auto_keep_termux_alive", true);
+        set => prefs.Edit().PutBoolean("auto_keep_termux_alive", value).Apply();
+    }
+
     /// <summary>Enables Zero-Secret P-256 ECDH Smart Knock native system biometric prompt.</summary>
     public bool SmartKnockEnabled {
         get => prefs.GetBoolean("smart_knock_enabled", true);

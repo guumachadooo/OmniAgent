@@ -21,6 +21,11 @@ for arg in "$@"; do
   case "$arg" in
     --bg|--background) BG_MODE=1 ;;
     --stop)
+      touch "${CFG_DIR}/stop.flag"
+      if [ -f "${CFG_DIR}/watchdog.pid" ] && kill -0 "$(cat "${CFG_DIR}/watchdog.pid")" 2>/dev/null; then
+        kill "$(cat "${CFG_DIR}/watchdog.pid")" 2>/dev/null || true
+        rm -f "${CFG_DIR}/watchdog.pid"
+      fi
       if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
         kill "$(cat "$PID_FILE")" && rm -f "$PID_FILE"
         echo "[OmniAgent] Stopped background daemon."
@@ -31,6 +36,7 @@ for arg in "$@"; do
       ;;
   esac
 done
+rm -f "${CFG_DIR}/stop.flag" 2>/dev/null || true
 
 RELAY_URL="${CAVERN_RELAY_URL:-}"
 PAIR_SECRET="${CAVERN_BRIDGE_PAIR_SECRET:-}"
@@ -82,9 +88,24 @@ if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/home" ]; th
   fi
 fi
 
-# Create convenient shortcut launcher in ~/.omni_agent/start.sh (supports --bg cleanly)
+# Create convenient shortcut launcher in ~/.omni_agent/start.sh (supports --bg and --watchdog cleanly)
 cat > "${CFG_DIR}/start.sh" << EOF
 #!/usr/bin/env bash
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+rm -f "${CFG_DIR}/stop.flag" 2>/dev/null || true
+if [ "\${1:-}" = "--watchdog" ]; then
+  if [ -f "${CFG_DIR}/watchdog.pid" ] && kill -0 "\$(cat "${CFG_DIR}/watchdog.pid")" 2>/dev/null; then
+    exit 0
+  fi
+  echo \$\$ > "${CFG_DIR}/watchdog.pid"
+  trap 'rm -f "${CFG_DIR}/watchdog.pid"' EXIT
+  while [ ! -f "${CFG_DIR}/stop.flag" ]; do
+    python3 -B "${SCRIPT_DIR}/omni_agent_daemon.py" --config "${CFG_FILE}" || true
+    [ -f "${CFG_DIR}/stop.flag" ] && break
+    sleep 4
+  done
+  exit 0
+fi
 if [ "\${1:-}" = "--bg" ] || [ "\${1:-}" = "--background" ]; then
   if [ -f "${PID_FILE}" ] && kill -0 "\$(cat "${PID_FILE}")" 2>/dev/null; then
     exit 0
