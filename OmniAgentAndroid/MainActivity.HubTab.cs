@@ -134,9 +134,14 @@ public sealed partial class MainActivity {
         actionsCard.AddView(row2, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
 
+        LinearLayout row3 = MakeHRow();
+        Button openQuadBtn = MakeActionPill(S["HubOpenQuadAiStudioBtn"], primary: true);
+        openQuadBtn.Click += (_, _) => StartActivity(new Intent(this, typeof(QuadAiStudioActivity)));
         Button openCavBtn = MakeActionPill(S["HubOpenCavernizeBtn"], primary: false);
         openCavBtn.Click += (_, _) => OpenCavernizeApp();
-        actionsCard.AddView(openCavBtn, new LinearLayout.LayoutParams(
+        row3.AddView(openQuadBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(8) });
+        row3.AddView(openCavBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        actionsCard.AddView(row3, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
         parent.AddView(actionsCard);
 
