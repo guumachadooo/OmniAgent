@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Cavernize AI Studio Cloud Mirror (E2E Zero-Token)
 // @namespace    https://github.com/guumachadooo/Cavern
-// @version      1.1.0
+// @version      1.2.0
 // @description  Zero-token E2E encrypted AI Studio chat & Thinking mirror to Cloudflare DO + 1-click sanitized Spike S2 X-Ray
 // @author       Cavernize Ecosystem
 // @match        https://aistudio.google.com/*
-// @noframes
+// @match        https://*.run.app/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -17,7 +17,7 @@
 (function () {
   "use strict";
 
-  const SCRIPT_VERSION = "1.1.0";
+  const SCRIPT_VERSION = "1.2.0";
   const DEFAULT_RELAY_URL = "https://cavernize-diag-relay.gustavomponciano2.workers.dev";
   const DEBOUNCE_MS = 2000;
   const MAX_XRAY_JSON_BYTES = 7800; // Strict <8 KB Spike S2 budget
@@ -670,19 +670,76 @@
     uiConfigOpen: false,
   };
 
-  function loadConfig() {
+  function readStoredJson() {
     try {
-      const raw = typeof GM_getValue === "function" ? GM_getValue(STORAGE_KEY_CFG, "") : "";
-      if (!raw) return;
-      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-      if (parsed && typeof parsed === "object") {
-        state.relayUrl = String(parsed.relayUrl || "").trim().replace(/\/+$/, "");
-        state.pairSecret = String(parsed.pairSecret || "").trim();
-        state.paused = Boolean(parsed.paused);
+      if (typeof GM_getValue === "function") {
+        const raw = GM_getValue(STORAGE_KEY_CFG, "");
+        if (raw) return typeof raw === "string" ? JSON.parse(raw) : raw;
       }
     } catch (_err) {
-      // ignore corrupted config
+      // fallback to localStorage
     }
+    try {
+      if (typeof localStorage !== "undefined") {
+        const raw = localStorage.getItem(STORAGE_KEY_CFG);
+        if (raw) return JSON.parse(raw);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return null;
+  }
+
+  function writeStoredJson(obj) {
+    const serialized = JSON.stringify(obj);
+    try {
+      if (typeof GM_setValue === "function") {
+        GM_setValue(STORAGE_KEY_CFG, serialized);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(STORAGE_KEY_CFG, serialized);
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function tryAutoPairFromUrlHash() {
+    try {
+      const h = String((window.location && window.location.hash) || "");
+      const m = h.match(/(?:^|[#&?])cavern_pair=([0-9a-fA-F]{64})(?:&|$)/);
+      if (!m) return false;
+      const secretHex = normalizePairSecretHex(m[1]);
+      const urlMatch = h.match(/(?:^|[#&?])cavern_relay=(https%3A%2F%2F[^&]+|https:\/\/[^&]+)/i);
+      const relay = urlMatch ? decodeURIComponent(urlMatch[1]).replace(/\/+$/, "") : state.relayUrl || DEFAULT_RELAY_URL;
+      state.relayUrl = relay;
+      state.pairSecret = secretHex;
+      state.paused = false;
+      state.status = "synced";
+      writeStoredJson({ relayUrl: relay, pairSecret: secretHex, paused: false });
+      if (window.history && typeof window.history.replaceState === "function") {
+        const cleanUrl = window.location.pathname + window.location.search;
+        window.history.replaceState(null, "", cleanUrl);
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function loadConfig() {
+    const parsed = readStoredJson();
+    if (parsed && typeof parsed === "object") {
+      state.relayUrl = String(parsed.relayUrl || DEFAULT_RELAY_URL).trim().replace(/\/+$/, "");
+      state.pairSecret = String(parsed.pairSecret || "").trim();
+      state.paused = Boolean(parsed.paused);
+    }
+    if (!state.relayUrl) state.relayUrl = DEFAULT_RELAY_URL;
+    tryAutoPairFromUrlHash();
     if (state.relayUrl && state.pairSecret) {
       state.status = state.paused ? "paused" : "synced";
     } else {
@@ -691,7 +748,7 @@
   }
 
   function saveConfig(relayUrl, pairSecret, paused = state.paused) {
-    const cleanUrl = String(relayUrl || "").trim().replace(/\/+$/, "");
+    const cleanUrl = String(relayUrl || DEFAULT_RELAY_URL).trim().replace(/\/+$/, "");
     const cleanSecret = normalizePairSecretHex(pairSecret);
     if (!/^https:\/\/[a-z0-9.-]+/i.test(cleanUrl)) {
       throw new Error("Relay URL must start with https://");
@@ -701,12 +758,7 @@
     state.paused = Boolean(paused);
     state.lastError = "";
     state.status = state.paused ? "paused" : "synced";
-    if (typeof GM_setValue === "function") {
-      GM_setValue(
-        STORAGE_KEY_CFG,
-        JSON.stringify({ relayUrl: cleanUrl, pairSecret: cleanSecret, paused: state.paused })
-      );
-    }
+    writeStoredJson({ relayUrl: cleanUrl, pairSecret: cleanSecret, paused: state.paused });
     updateUi();
   }
 
@@ -1051,11 +1103,39 @@
     return "#f59e0b";
   }
 
-  function makeEl(tag, className, text) {
+  function applyStyles(el, stylesObj) {
+    for (const [k, v] of Object.entries(stylesObj)) {
+      el.style.setProperty(k, String(v), "important");
+    }
+    return el;
+  }
+
+  function makeEl(tag, stylesObj, text) {
     const el = document.createElement(tag);
-    if (className) el.className = className;
+    if (stylesObj) applyStyles(el, stylesObj);
     if (text !== undefined && text !== null) el.textContent = String(text);
     return el;
+  }
+
+  function promptQuickPairFallback() {
+    try {
+      const current = state.pairSecret ? `${state.pairSecret.slice(0, 6)}...${state.pairSecret.slice(-6)}` : "nao configurado";
+      const val = window.prompt(
+        `Cavernize AI Studio Mirror v${SCRIPT_VERSION}\nStatus: ${state.status} (secret: ${current})\n\nCole seu CAVERN_BRIDGE_PAIR_SECRET (64 hex) ou deixe em branco para rodar X-Ray + Sync agora:`,
+        ""
+      );
+      if (val === null) return;
+      const trimmed = String(val || "").trim();
+      if (trimmed) {
+        saveConfig(state.relayUrl || DEFAULT_RELAY_URL, trimmed, false);
+      }
+      if (state.pairSecret) {
+        uploadXrayNow();
+        syncNow(true);
+      }
+    } catch (_err) {
+      // ignore
+    }
   }
 
   function mountUi() {
@@ -1064,101 +1144,175 @@
     if (uiRefs && uiRefs.host && uiRefs.host.isConnected) return;
     uiRefs = null;
 
-    const host = document.createElement("div");
+    // 100% CSP-immune light-DOM construction (zero innerHTML, zero <style>, zero inline style attributes!)
+    const host = makeEl("div", {
+      position: "fixed",
+      right: "10px",
+      top: "56px",
+      "z-index": "2147483647",
+      display: "flex",
+      "flex-direction": "column",
+      "align-items": "flex-end",
+      gap: "8px",
+      "font-family": "system-ui, -apple-system, sans-serif",
+      "pointer-events": "auto",
+    });
     host.id = "cavern-tm-mirror-host";
-    host.style.cssText =
-      "position:fixed;right:12px;top:58px;z-index:2147483647;font-family:system-ui,-apple-system,sans-serif;pointer-events:auto;";
-    const shadow = host.attachShadow({ mode: "closed" });
 
-    // 100% TrustedTypes-safe DOM construction (NEVER uses innerHTML on Google origin!)
-    const styleEl = document.createElement("style");
-    styleEl.textContent = [
-      ".wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }",
-      ".dot { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; background: rgba(15,23,42,0.92); color: #f8fafc; border: 1.5px solid rgba(148,163,184,0.45); cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.55); font-size: 11px; font-weight: 600; outline: none; backdrop-filter: blur(8px); -webkit-tap-highlight-color: transparent; }",
-      ".dot-led { width: 9px; height: 9px; border-radius: 999px; background: #f59e0b; flex-shrink: 0; }",
-      ".panel { display: none; width: min(300px, calc(100vw - 24px)); background: rgba(15,23,42,0.97); color: #e2e8f0; border: 1px solid rgba(148,163,184,0.35); border-radius: 14px; padding: 12px; box-shadow: 0 14px 36px rgba(0,0,0,0.65); font-size: 12px; line-height: 1.4; backdrop-filter: blur(14px); }",
-      ".panel.open { display: block; }",
-      ".hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 600; font-size: 12.5px; }",
-      ".meta { color: #94a3b8; font-size: 11px; margin-bottom: 8px; white-space: pre-line; word-break: break-word; }",
-      ".err { color: #fca5a5; font-size: 11px; margin-bottom: 8px; display: none; word-break: break-word; }",
-      ".row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }",
-      "button.btn { flex: 1; min-width: 82px; background: rgba(51,65,85,0.88); color: #f8fafc; border: 1px solid rgba(148,163,184,0.3); border-radius: 8px; padding: 7px 9px; font-size: 11.5px; cursor: pointer; font-weight: 600; }",
-      "button.btn.pri { background: #2563eb; border-color: #3b82f6; }",
-      ".cfg { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.22); }",
-      ".cfg.open { display: block; }",
-      "input, textarea { width: 100%; box-sizing: border-box; background: rgba(2,6,23,0.9); color: #f8fafc; border: 1px solid rgba(148,163,184,0.35); border-radius: 7px; padding: 7px 8px; font-size: 11.5px; margin-bottom: 6px; font-family: ui-monospace, monospace; }",
-      "label { display: block; color: #94a3b8; font-size: 10.5px; margin-bottom: 3px; }",
-    ].join("\n");
-    shadow.appendChild(styleEl);
-
-    const wrap = makeEl("div", "wrap");
-    const dot = makeEl("button", "dot");
+    const dot = makeEl("button", {
+      display: "inline-flex",
+      "align-items": "center",
+      gap: "6px",
+      height: "30px",
+      padding: "0 11px",
+      "border-radius": "999px",
+      background: "#0f172a",
+      color: "#f8fafc",
+      border: "1.5px solid #475569",
+      cursor: "pointer",
+      "box-shadow": "0 4px 14px rgba(0,0,0,0.65)",
+      "font-size": "11.5px",
+      "font-weight": "700",
+      "line-height": "1",
+    });
     dot.type = "button";
-    dot.title = "Cavernize AI Studio Mirror";
-    const dotLed = makeEl("span", "dot-led");
-    const dotTxt = makeEl("span", "", "Cavern");
+    const dotLed = makeEl("span", {
+      width: "9px",
+      height: "9px",
+      "border-radius": "999px",
+      background: "#f59e0b",
+      display: "inline-block",
+    });
+    const dotTxt = makeEl("span", { color: "#f8fafc", "font-size": "11.5px" }, "Cavern");
     dot.appendChild(dotLed);
     dot.appendChild(dotTxt);
 
-    const panel = makeEl("div", "panel");
-    const hdr = makeEl("div", "hdr");
-    hdr.appendChild(makeEl("span", "", "Cavernize E2E Mirror"));
-    const badge = makeEl("span", "", `v${SCRIPT_VERSION}`);
-    badge.style.cssText = "font-size:10.5px;color:#94a3b8;";
-    hdr.appendChild(badge);
+    const panel = makeEl("div", {
+      display: "none",
+      width: "290px",
+      "max-width": "calc(100vw - 24px)",
+      background: "#0f172a",
+      color: "#e2e8f0",
+      border: "1.5px solid #475569",
+      "border-radius": "14px",
+      padding: "12px",
+      "box-shadow": "0 14px 36px rgba(0,0,0,0.75)",
+      "font-size": "12px",
+      "line-height": "1.4",
+    });
+
+    const hdr = makeEl("div", {
+      display: "flex",
+      "justify-content": "space-between",
+      "align-items": "center",
+      "margin-bottom": "6px",
+      "font-weight": "700",
+      "font-size": "12.5px",
+      color: "#f8fafc",
+    });
+    hdr.appendChild(makeEl("span", null, "Cavernize E2E Mirror"));
+    hdr.appendChild(makeEl("span", { "font-size": "10.5px", color: "#94a3b8" }, `v${SCRIPT_VERSION}`));
     panel.appendChild(hdr);
 
-    const meta = makeEl("div", "meta", "Status: unconfigured");
-    const err = makeEl("div", "err", "");
+    const meta = makeEl(
+      "div",
+      {
+        color: "#cbd5e1",
+        "font-size": "11px",
+        "margin-bottom": "8px",
+        "white-space": "pre-line",
+        "word-break": "break-word",
+      },
+      "Status: unconfigured"
+    );
+    const err = makeEl(
+      "div",
+      {
+        color: "#fca5a5",
+        "font-size": "11px",
+        "margin-bottom": "8px",
+        display: "none",
+        "word-break": "break-word",
+      },
+      ""
+    );
     panel.appendChild(meta);
     panel.appendChild(err);
 
-    const row1 = makeEl("div", "row");
-    const btnXray = makeEl("button", "btn pri", "Run X-Ray (S2)");
+    const btnStyle = {
+      flex: "1",
+      "min-width": "80px",
+      background: "#334155",
+      color: "#f8fafc",
+      border: "1px solid #64748b",
+      "border-radius": "8px",
+      padding: "7px 9px",
+      "font-size": "11.5px",
+      cursor: "pointer",
+      "font-weight": "600",
+    };
+    const priBtnStyle = { ...btnStyle, background: "#2563eb", border: "1px solid #60a5fa" };
+
+    const row1 = makeEl("div", { display: "flex", gap: "6px", "margin-bottom": "6px" });
+    const btnXray = makeEl("button", priBtnStyle, "Run X-Ray (S2)");
     btnXray.type = "button";
-    const btnSync = makeEl("button", "btn", "Sync Now");
+    const btnSync = makeEl("button", btnStyle, "Sync Now");
     btnSync.type = "button";
     row1.appendChild(btnXray);
     row1.appendChild(btnSync);
     panel.appendChild(row1);
 
-    const row2 = makeEl("div", "row");
-    const btnPause = makeEl("button", "btn", "Pause");
+    const row2 = makeEl("div", { display: "flex", gap: "6px", "margin-bottom": "6px" });
+    const btnPause = makeEl("button", btnStyle, "Pause");
     btnPause.type = "button";
-    const btnCfg = makeEl("button", "btn", "Configure");
+    const btnCfg = makeEl("button", btnStyle, "Configure");
     btnCfg.type = "button";
     row2.appendChild(btnPause);
     row2.appendChild(btnCfg);
     panel.appendChild(row2);
 
-    const cfg = makeEl("div", "cfg");
-    cfg.appendChild(makeEl("label", "", "Pair Secret (64 hex CAVERN_BRIDGE_PAIR_SECRET):"));
-    const inSecret = makeEl("input");
+    const cfg = makeEl("div", {
+      display: "none",
+      "margin-top": "8px",
+      "padding-top": "8px",
+      "border-top": "1px solid #334155",
+    });
+    const lblStyle = { display: "block", color: "#94a3b8", "font-size": "10.5px", "margin-bottom": "3px" };
+    const inStyle = {
+      width: "100%",
+      "box-sizing": "border-box",
+      background: "#020617",
+      color: "#f8fafc",
+      border: "1px solid #475569",
+      "border-radius": "7px",
+      padding: "7px 8px",
+      "font-size": "11.5px",
+      "margin-bottom": "6px",
+      "font-family": "ui-monospace, monospace",
+    };
+
+    cfg.appendChild(makeEl("label", lblStyle, "Pair Secret (64 hex CAVERN_BRIDGE_PAIR_SECRET):"));
+    const inSecret = makeEl("input", inStyle);
     inSecret.type = "password";
     inSecret.placeholder = "Cole aqui seu CAVERN_BRIDGE_PAIR_SECRET";
     cfg.appendChild(inSecret);
 
-    cfg.appendChild(makeEl("label", "", "Relay URL (ja preenchido):"));
-    const inUrl = makeEl("input");
+    cfg.appendChild(makeEl("label", lblStyle, "Relay URL:"));
+    const inUrl = makeEl("input", inStyle);
     inUrl.type = "text";
     inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
     cfg.appendChild(inUrl);
 
-    cfg.appendChild(makeEl("label", "", "Ou cole JSON completo (opcional):"));
-    const inJson = makeEl("textarea");
-    inJson.rows = 2;
-    inJson.placeholder = '{"relayUrl":"https://...","pairSecret":"64-hex"}';
+    const inJson = makeEl("textarea", { ...inStyle, display: "none" });
     cfg.appendChild(inJson);
 
-    const btnSave = makeEl("button", "btn pri", "Save & Test X-Ray");
+    const btnSave = makeEl("button", { ...priBtnStyle, width: "100%" }, "Save & Test X-Ray");
     btnSave.type = "button";
-    btnSave.style.width = "100%";
     cfg.appendChild(btnSave);
     panel.appendChild(cfg);
 
-    wrap.appendChild(dot);
-    wrap.appendChild(panel);
-    shadow.appendChild(wrap);
+    host.appendChild(dot);
+    host.appendChild(panel);
     rootTarget.appendChild(host);
 
     uiRefs = {
@@ -1210,23 +1364,15 @@
       if (state.uiConfigOpen) {
         uiRefs.inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
         uiRefs.inSecret.value = "";
-        uiRefs.inJson.value = "";
       }
       updateUi();
     });
     uiRefs.btnSave.addEventListener("click", async () => {
       try {
-        let u = uiRefs.inUrl.value.trim() || DEFAULT_RELAY_URL;
+        const u = uiRefs.inUrl.value.trim() || DEFAULT_RELAY_URL;
         let s = uiRefs.inSecret.value.trim();
-        const rawJson = uiRefs.inJson.value.trim();
-        if (rawJson) {
-          const obj = JSON.parse(rawJson);
-          if (obj.relayUrl) u = String(obj.relayUrl).trim();
-          if (obj.pairSecret) s = String(obj.pairSecret).trim();
-        }
         if (!s && state.pairSecret) s = state.pairSecret;
         saveConfig(u, s, false);
-        uiRefs.inJson.value = "";
         uiRefs.inSecret.value = "";
         state.uiConfigOpen = false;
         updateUi();
@@ -1244,16 +1390,15 @@
 
   function updateUi() {
     if (!uiRefs) return;
-    uiRefs.dotLed.style.background = statusColor(state.status);
+    uiRefs.dotLed.style.setProperty("background", statusColor(state.status), "important");
     uiRefs.dotTxt.textContent =
       state.status === "unconfigured"
         ? "Cavern (Setup)"
         : state.status === "synced"
         ? `Cavern (${state.syncedTurns})`
         : `Cavern (${state.status})`;
-    uiRefs.dot.title = `Cavernize E2E Mirror: ${state.status} (${state.syncedTurns} turns, ${state.syncedThoughts} thoughts)`;
-    uiRefs.panel.classList.toggle("open", state.uiPanelOpen);
-    uiRefs.cfg.classList.toggle("open", state.uiConfigOpen);
+    uiRefs.panel.style.setProperty("display", state.uiPanelOpen ? "block" : "none", "important");
+    uiRefs.cfg.style.setProperty("display", state.uiConfigOpen ? "block" : "none", "important");
     uiRefs.btnPause.textContent = state.paused ? "Resume" : "Pause";
     const convId = extractConvIdFromUrl(window.location.href);
     const xrayLabel = state.xrayUploadedUtc ? "X-Ray OK" : "X-Ray pending";
@@ -1262,10 +1407,10 @@
       `Conv: ${convId}\n` +
       `Mirrored: ${state.syncedTurns} turns · ${state.syncedThoughts} thoughts · ${state.netSamples.length} net`;
     if (state.lastError) {
-      uiRefs.err.style.display = "block";
+      uiRefs.err.style.setProperty("display", "block", "important");
       uiRefs.err.textContent = state.lastError;
     } else {
-      uiRefs.err.style.display = "none";
+      uiRefs.err.style.setProperty("display", "none", "important");
       uiRefs.err.textContent = "";
     }
   }
@@ -1274,25 +1419,37 @@
 
   loadConfig();
   installPassiveNetworkHooks();
+  window.addEventListener("hashchange", () => {
+    if (tryAutoPairFromUrlHash()) {
+      updateUi();
+      uploadXrayNow();
+      syncNow(true);
+    }
+  });
 
   if (typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand("Cavernize Mirror: Open Panel / Configure", () => {
       mountUi();
       state.uiPanelOpen = true;
       state.uiConfigOpen = true;
-      if (uiRefs && uiRefs.inUrl) {
-        uiRefs.inUrl.value = state.relayUrl || DEFAULT_RELAY_URL;
-      }
       updateUi();
+      // Native browser prompt fallback so Edge Mobile users can configure even if page overlays cover DOM
+      promptQuickPairFallback();
     });
     GM_registerMenuCommand("Cavernize Mirror: Run Sanitized X-Ray (Spike S2)", () => {
       mountUi();
-      state.uiPanelOpen = true;
-      updateUi();
+      if (!state.pairSecret) {
+        promptQuickPairFallback();
+        return;
+      }
       uploadXrayNow();
     });
     GM_registerMenuCommand("Cavernize Mirror: Force Sync Now", () => {
       mountUi();
+      if (!state.pairSecret) {
+        promptQuickPairFallback();
+        return;
+      }
       syncNow(true);
     });
   }
@@ -1308,12 +1465,19 @@
       scheduleSync();
     });
     obs.observe(target, { childList: true, subtree: true, characterData: true });
+    // Continuous 1.5s watchdog ensures button stays mounted across Angular root replacements
+    setInterval(() => {
+      if (!uiRefs || !uiRefs.host || !uiRefs.host.isConnected) {
+        mountUi();
+      }
+    }, 1500);
     setTimeout(() => {
       mountUi();
       if (state.relayUrl && state.pairSecret && !state.paused) {
+        uploadXrayNow();
         syncNow(false);
       }
-    }, 3000);
+    }, 2000);
   }
 
   if (document.readyState === "loading") {

@@ -577,6 +577,8 @@ test("Tampermonkey aistudio_cloud_mirror.user.js v4 WebCrypto, secret redaction,
   assert.equal(xray.thinkingObservedInNet, true);
   assert.equal(tm.extractConvIdFromUrl("https://aistudio.google.com/app/prompts/1AbCdEfGhIj"), "ais_1AbCdEfGhIj");
   assert.ok(!src.includes(".innerHTML"), "Userscript must never assign .innerHTML (Google TrustedTypes CSP blocks it)");
+  assert.ok(!src.includes('createElement("style")'), "Userscript must never inject <style> tags (Google style-src CSP blocks nonceless style tags)");
+  assert.ok(!src.includes(".cssText"), "Userscript must use style.setProperty instead of .cssText");
 });
 
 
