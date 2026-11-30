@@ -8228,7 +8228,13 @@ class TestW62HooklessCompatLayer(unittest.TestCase):
             (repo / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
             (repo / "obsolete.py").write_text("OLD = 1\n", encoding="utf-8")
 
-            env = {"AI_STUDIO": "1", "DFP_TURN_STATE_DIR": state_td}
+            env = {
+                "AI_STUDIO": "1",
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "GITHUB_ACTIONS": "",
+                "CI": "",
+                "DFP_TURN_STATE_DIR": state_td,
+            }
             pre = hookless_compat.run_preflight(
                 repo,
                 prompt="Refactor routing module and add tests",
@@ -8289,7 +8295,13 @@ class TestW62HooklessCompatLayer(unittest.TestCase):
             )
             # Pre-existing legacy line containing FORBIDDEN_TOKEN must NOT false-positive on untouched lines
             (repo / "core.py").write_text("OLD_REF = FORBIDDEN_TOKEN\ndef ok():\n    return 1\n", encoding="utf-8")
-            env = {"AI_STUDIO": "1", "DFP_TURN_STATE_DIR": state_td}
+            env = {
+                "AI_STUDIO": "1",
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "GITHUB_ACTIONS": "",
+                "CI": "",
+                "DFP_TURN_STATE_DIR": state_td,
+            }
 
             # 1) Missing snapshot fallback warns honestly without crashing
             no_snap = hookless_compat.run_postflight(
@@ -8389,6 +8401,9 @@ class TestW63AiStudioStructuralParityV2(unittest.TestCase):
             status_file = Path(state_td) / ".dfp_guard_status.json"
             env = {
                 "AI_STUDIO": "1",
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "GITHUB_ACTIONS": "",
+                "CI": "",
                 "DFP_AISTUDIO_STATE_DIR": state_td,
                 "DFP_GUARD_STATUS_PATH": str(status_file),
             }
@@ -8442,6 +8457,9 @@ class TestW63AiStudioStructuralParityV2(unittest.TestCase):
 
             env = {
                 "AI_STUDIO": "1",
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "GITHUB_ACTIONS": "",
+                "CI": "",
                 "DFP_TURN_STATE_DIR": str(Path(state_td) / "turn"),
                 "DFP_AISTUDIO_STATE_DIR": str(Path(state_td) / "aistudio"),
                 "DFP_GUARD_STATUS_PATH": str(Path(state_td) / "status.json"),
@@ -8540,7 +8558,13 @@ class TestW63AiStudioStructuralParityV2(unittest.TestCase):
                 "class Engine:\n    def start(self):\n        return 'started'\n\ndef compute_gain(db: float) -> float:\n    return db * 2.0\n",
                 encoding="utf-8",
             )
-            env = {"AI_STUDIO": "1", "DFP_AISTUDIO_STATE_DIR": state_td}
+            env = {
+                "AI_STUDIO": "1",
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "GITHUB_ACTIONS": "",
+                "CI": "",
+                "DFP_AISTUDIO_STATE_DIR": state_td,
+            }
 
             r_map = run_script("plan_tool.py", ["--workspace", str(repo), "map", "sample_mod.py"], cwd=repo, env_extra=env)
             self.assertEqual(r_map.returncode, 0, r_map.stdout + r_map.stderr)
