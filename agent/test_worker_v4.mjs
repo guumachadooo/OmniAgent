@@ -432,5 +432,151 @@ test("Worker v6.2 /v1/vault/* enforces fail-closed 503, E2E ciphertext storage i
   assert.equal(locked.status, 429);
 });
 
+test("Worker v6.3 /v1/transcript/* enforces auth, strict v4 E2E (0 plaintext), DO storage (0 KV writes), dedup, replace & X-Ray", async () => {
+  const kv = makeMockKv();
+  const env = { RELAY_KV: kv, HUB_DO: makeMockDoNamespace() };
+  const h = { "X-Device-Hash": DEV_HASH, "X-Agent-Key": AGENT_KEY };
+
+  const health = await req(env, "GET", "/health");
+  assert.equal(health.json.supportsTranscripts, true);
+
+  // Unauthenticated blocked
+  assert.equal((await req(env, "GET", "/v1/transcript/list")).status, 401);
+  assert.equal((await req(env, "GET", "/v1/transcript/xray", h)).status, 404);
+
+  // Reject non-v4 / plaintext envelope on X-Ray & append
+  const badXray = await req(env, "POST", "/v1/transcript/xray", h, { envelope: { v: 1, text: "plain" } });
+  assert.equal(badXray.status, 400);
+  const badEv = await req(env, "POST", "/v1/transcript/append", h, {
+    convId: "ais_demo1",
+    events: [{ eventId: "e1", envelope: { v: 4, nonce: "short", ct: "", tag: "bad" } }],
+  });
+  assert.equal(badEv.status, 400);
+
+  const validEnv = (ctVal) => ({
+    v: 4,
+    gz: false,
+    nonce: "AAAAAAAAAAAAAAAAAAAAAA==",
+    ct: ctVal,
+    tag: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+  });
+
+  // Upload & fetch encrypted X-Ray
+  const xPut = await req(env, "POST", "/v1/transcript/xray", h, {
+    source: "tampermonkey/1.0.0",
+    envelope: validEnv("XRAY_CT_1"),
+  });
+  assert.equal(xPut.status, 200);
+  assert.equal(xPut.headers.get("Cache-Control"), "no-store");
+  const xGet = await req(env, "GET", "/v1/transcript/xray", h);
+  assert.equal(xGet.status, 200);
+  assert.equal(xGet.json.xray.envelope.ct, "XRAY_CT_1");
+
+  // Append events with dedup and streaming replace
+  const a1 = await req(env, "POST", "/v1/transcript/append", h, {
+    convId: "ais_demo1",
+    metaEnvelope: validEnv("META_CT_1"),
+    events: [
+      { eventId: "turn_0", kind: "turn", contentHash: "aaaa", tsMs: 1700000001000, envelope: validEnv("TURN0_V1") },
+      { eventId: "turn_1", kind: "thinking", contentHash: "bbbb", tsMs: 1700000002000, envelope: validEnv("TURN1_V1") },
+    ],
+  });
+  assert.equal(a1.status, 200);
+  assert.equal(a1.json.accepted, 2);
+  assert.equal(a1.json.lastSeq, 2);
+
+  // Duplicate hash skipped; changed hash with replace=true increments seq
+  const a2 = await req(env, "POST", "/v1/transcript/append", h, {
+    convId: "ais_demo1",
+    events: [
+      { eventId: "turn_0", kind: "turn", contentHash: "aaaa", replace: true, envelope: validEnv("TURN0_V1") },
+      { eventId: "turn_1", kind: "turn", contentHash: "cccc", replace: true, envelope: validEnv("TURN1_V2") },
+    ],
+  });
+  assert.equal(a2.status, 200);
+  assert.equal(a2.json.skippedDuplicates, 1);
+  assert.equal(a2.json.updated, 1);
+  assert.equal(a2.json.lastSeq, 3);
+
+  // List & incremental pull
+  const ls = await req(env, "GET", "/v1/transcript/list", h);
+  assert.equal(ls.json.conversations.length, 1);
+  assert.equal(ls.json.conversations[0].convId, "ais_demo1");
+  const pullDelta = await req(env, "GET", "/v1/transcript/pull?convId=ais_demo1&afterSeq=2", h);
+  assert.equal(pullDelta.status, 200);
+  assert.equal(pullDelta.json.events.length, 1);
+  assert.equal(pullDelta.json.events[0].envelope.ct, "TURN1_V2");
+
+  // Delete & verify 0 KV writes throughout
+  assert.equal((await req(env, "DELETE", "/v1/transcript/delete?convId=ais_demo1", h)).status, 200);
+  assert.equal((await req(env, "GET", "/v1/transcript/pull?convId=ais_demo1", h)).status, 404);
+  assert.equal(kv.putCount, 0);
+});
+
+test("Tampermonkey aistudio_cloud_mirror.user.js v4 WebCrypto, secret redaction, Spike S2 X-Ray scrubber & SSE thinking parser", async () => {
+  const vm = await import("node:vm");
+  const tmPath = path.resolve(__dirname, "aistudio_cloud_mirror.user.js");
+  const src = fs.readFileSync(tmPath, "utf-8");
+  const sandbox = {
+    globalThis: {},
+    crypto: globalThis.crypto,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    Buffer,
+    CompressionStream: globalThis.CompressionStream,
+    DecompressionStream: globalThis.DecompressionStream,
+    Response: globalThis.Response,
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox);
+  const tm = sandbox.__CAVERN_TM_EXPORTS__;
+  assert.ok(tm, "Expected __CAVERN_TM_EXPORTS__");
+
+  // 1. Key derivation matches Worker / omni_protocol.py
+  assert.equal(await tm.computeDeviceHash(PAIR_SECRET), DEV_HASH);
+  assert.equal(await tm.computeAgentKey(PAIR_SECRET), AGENT_KEY);
+
+  // 2. v4 Encrypt-then-MAC roundtrip + tamper rejection
+  const payload = { role: "model", text: "Hello Cavern!", thinking: "Internal CoT" };
+  const envV4 = await tm.encryptEnvelopeV4(PAIR_SECRET, "tr:ais_demo:t1", payload);
+  assert.equal(envV4.v, 4);
+  const dec = await tm.decryptEnvelopeV4(PAIR_SECRET, "tr:ais_demo:t1", envV4);
+  assert.deepEqual(JSON.parse(JSON.stringify(dec)), payload);
+  await assert.rejects(() => tm.decryptEnvelopeV4(PAIR_SECRET, "tr:wrong_ctx", envV4), /HMAC/);
+
+  // 3. Aggressive client-side secret redaction
+  const fakeGoogleKey = ["AIza", "SyAbcdefghijklmnopqrstuvwxyz1234567"].join("");
+  const fakeGhPat = ["ghp", "_1234567890abcdefghij1234567890"].join("");
+  const fakeJwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "abcdefghijk"].join(".");
+  const dirty = `${fakeGoogleKey} ${fakeGhPat} Bearer ${fakeJwt} CLOUDFLARE_API_TOKEN=cf_secret_9876543210 ${PAIR_SECRET}`;
+  const clean = tm.redactSecrets(dirty, PAIR_SECRET);
+  assert.ok(!clean.includes(fakeGoogleKey.slice(0, 8)));
+  assert.ok(!clean.includes(fakeGhPat.slice(0, 9)));
+  assert.ok(!clean.includes("eyJhbGci"));
+  assert.ok(!clean.includes("cf_secret_9876543210"));
+  assert.ok(!clean.includes(PAIR_SECRET));
+
+  // 4. Spike S2 X-Ray scrubber replaces all strings with <TEXT:N> and stays < 8 KB
+  const sseRaw = 'data: {"candidates":[{"content":{"parts":[{"text":"Secret thought chain","thought":true},{"text":"Visible answer"}]}}]}\n';
+  const parsed = tm.parseNetworkPayload(sseRaw);
+  assert.equal(parsed.isSse, true);
+  assert.deepEqual(Array.from(parsed.thoughts), ["Secret thought chain"]);
+  assert.deepEqual(Array.from(parsed.texts), ["Visible answer"]);
+  const xray = tm.buildXrayReport(
+    "https://aistudio.google.com/app/prompts/1AbCdEfGhIj?key=secret_query",
+    [{ method: "POST", urlPath: "aistudio.google.com/api", hasThoughts: true, shape: parsed.scrubbedShape }],
+    Array.from({ length: 120 }, (_, i) => ({ tag: "ms-chat-turn", cls: `turn-${i}`, textLen: 42, childCount: 2 }))
+  );
+  const xrayJson = JSON.stringify(xray);
+  assert.ok(xrayJson.length <= 8000, `X-Ray exceeded 8KB: ${xrayJson.length}`);
+  assert.ok(!xrayJson.includes("Secret thought chain"));
+  assert.ok(!xrayJson.includes("Visible answer"));
+  assert.ok(!xrayJson.includes("secret_query"));
+  assert.equal(xray.thinkingObservedInNet, true);
+  assert.equal(tm.extractConvIdFromUrl("https://aistudio.google.com/app/prompts/1AbCdEfGhIj"), "ais_1AbCdEfGhIj");
+});
+
 
 

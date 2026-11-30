@@ -46,6 +46,13 @@ const MAX_HISTORY_ENTRIES = 10;
 const MAX_AGENT_QUEUE = 16;
 const MAX_BLOB_CHUNKS = 64;
 const MAX_SWARM_TASKS = 32;
+const TRANSCRIPT_TTL_SECONDS = 30 * 24 * 3600; // 30 days durable transcript retention
+const TRANSCRIPT_XRAY_TTL_SECONDS = 7 * 24 * 3600; // 7 days X-Ray spike telemetry retention
+const TRANSCRIPT_MAX_BODY_BYTES = 256 * 1024; // 256 KB per transcript append batch
+const TRANSCRIPT_XRAY_MAX_BYTES = 64 * 1024; // 64 KB ceiling for encrypted X-Ray envelope
+const TRANSCRIPT_MAX_CONVS = 64;
+const TRANSCRIPT_MAX_EVENTS_PER_CONV = 500;
+const TRANSCRIPT_MAX_BATCH = 50;
 const KNOWN_AGENT_CHANNELS = ["termux", "android", "debian", "cavernize"];
 const CMD_NAME_RE = /^[a-z0-9_.:-]{1,64}$/;
 const CHANNEL_RE = /^[a-z0-9_-]{1,32}$/;
@@ -238,6 +245,43 @@ function getValidChannel(request, fallback = "termux") {
  */
 function sanitizeId(raw) {
   return String(raw || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+}
+
+/**
+ * Validates that an object is a strict v4 E2E Encrypt-then-MAC ciphertext envelope (zero plaintext).
+ * @param {any} envObj
+ * @returns {boolean}
+ */
+function isValidV4Envelope(envObj) {
+  return Boolean(
+    envObj &&
+    typeof envObj === "object" &&
+    !Array.isArray(envObj) &&
+    Number(envObj.v) === 4 &&
+    typeof envObj.nonce === "string" &&
+    envObj.nonce.length >= 16 &&
+    envObj.nonce.length <= 64 &&
+    typeof envObj.ct === "string" &&
+    envObj.ct.length > 0 &&
+    typeof envObj.tag === "string" &&
+    envObj.tag.length >= 32 &&
+    envObj.tag.length <= 80
+  );
+}
+
+/**
+ * Strips any extra properties from a validated v4 envelope so zero plaintext fields can sneak in.
+ * @param {any} envObj
+ * @returns {{ v: number, gz: boolean, nonce: string, ct: string, tag: string }}
+ */
+function normalizeV4Envelope(envObj) {
+  return {
+    v: 4,
+    gz: Boolean(envObj.gz),
+    nonce: String(envObj.nonce),
+    ct: String(envObj.ct),
+    tag: String(envObj.tag),
+  };
 }
 
 /**
@@ -959,6 +1003,263 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
     return jsonResp({ ok: false, error: "Unknown swarm endpoint." }, 404);
   }
 
+  // ==================== V6.3 E2E ENCRYPTED CHAT TRANSCRIPT & X-RAY MIRROR (/v1/transcript/*) ====================
+  if (path.startsWith("/v1/transcript/")) {
+    const bucket = await resolveAgentBucket(request);
+    if (!bucket) {
+      return jsonResp({
+        ok: false,
+        error: "Missing or invalid X-Device-Hash / X-Agent-Key headers (64 hex chars each).",
+      }, 401);
+    }
+    const trPrefix = `tr:${bucket}:`;
+    const idxKey = `${trPrefix}index`;
+    const xrayKey = `${trPrefix}xray`;
+
+    // T1. Upload latest sanitized E2E X-Ray report (Spike S2 & 1-click self-heal)
+    if (request.method === "POST" && path === "/v1/transcript/xray") {
+      const parsed = await readBoundedJson(request, TRANSCRIPT_XRAY_MAX_BYTES);
+      if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+      const d = parsed.data || {};
+      if (!isValidV4Envelope(d.envelope)) {
+        return jsonResp(
+          { ok: false, error: "Invalid E2E X-Ray envelope (expected v4 ciphertext object with nonce, ct, tag)." },
+          400
+        );
+      }
+      const envClean = normalizeV4Envelope(d.envelope);
+      const nowUtc = new Date().toISOString();
+      const sha = await sha256Hex(JSON.stringify(envClean));
+      const record = {
+        updatedAtUtc: nowUtc,
+        source: String(d.source || "tampermonkey").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 48),
+        schemaVersion: Number(d.schemaVersion) || 1,
+        sha256: sha,
+        envelope: envClean,
+      };
+      const serialized = JSON.stringify(record);
+      await store.put(xrayKey, serialized, { expirationTtl: TRANSCRIPT_XRAY_TTL_SECONDS });
+      return jsonResp({ ok: true, updatedAtUtc: nowUtc, sha256: sha, bytes: serialized.length });
+    }
+
+    // T2. Retrieve latest E2E X-Ray report
+    if (request.method === "GET" && path === "/v1/transcript/xray") {
+      const raw = await store.get(xrayKey);
+      if (!raw) {
+        return jsonResp({ ok: false, error: "No X-Ray report uploaded yet." }, 404);
+      }
+      return jsonResp({ ok: true, xray: JSON.parse(raw) });
+    }
+
+    // T3. Append batch of E2E-encrypted chat/Thinking events for a conversation (0 plaintext stored)
+    if (request.method === "POST" && path === "/v1/transcript/append") {
+      const parsed = await readBoundedJson(request, TRANSCRIPT_MAX_BODY_BYTES);
+      if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+      const d = parsed.data || {};
+      const convId = sanitizeId(d.convId);
+      if (!convId || convId.length < 3) {
+        return jsonResp({ ok: false, error: "Missing or invalid convId (3..64 alphanumeric/_/- chars)." }, 400);
+      }
+      const rawEvents = Array.isArray(d.events) ? d.events : [];
+      if (rawEvents.length === 0 || rawEvents.length > TRANSCRIPT_MAX_BATCH) {
+        return jsonResp({ ok: false, error: `Expected 1..${TRANSCRIPT_MAX_BATCH} encrypted events.` }, 400);
+      }
+      let metaEnvelope = null;
+      if (d.metaEnvelope !== undefined && d.metaEnvelope !== null) {
+        if (!isValidV4Envelope(d.metaEnvelope)) {
+          return jsonResp({ ok: false, error: "Invalid metaEnvelope (expected v4 E2E ciphertext)." }, 400);
+        }
+        metaEnvelope = normalizeV4Envelope(d.metaEnvelope);
+      }
+
+      const validated = [];
+      for (let i = 0; i < rawEvents.length; i++) {
+        const item = rawEvents[i];
+        if (!item || typeof item !== "object" || !isValidV4Envelope(item.envelope)) {
+          return jsonResp({ ok: false, error: `Event at index ${i} missing valid v4 E2E envelope.` }, 400);
+        }
+        const eventId = sanitizeId(item.eventId);
+        if (!eventId || eventId.length < 2) {
+          return jsonResp({ ok: false, error: `Event at index ${i} missing valid eventId.` }, 400);
+        }
+        const kind = String(item.kind || "turn").replace(/[^a-z0-9_-]/gi, "").toLowerCase().slice(0, 24) || "turn";
+        const contentHash = String(item.contentHash || "").replace(/[^0-9a-f]/gi, "").toLowerCase().slice(0, 64);
+        const tsMs = Number.isFinite(Number(item.tsMs)) && Number(item.tsMs) > 0 ? Math.floor(Number(item.tsMs)) : Date.now();
+        validated.push({
+          eventId,
+          kind,
+          contentHash,
+          tsMs,
+          replace: Boolean(item.replace),
+          envelope: normalizeV4Envelope(item.envelope),
+        });
+      }
+
+      const nowUtc = new Date().toISOString();
+      const convKey = `${trPrefix}c:${convId}`;
+      let conv = null;
+      try {
+        const rawConv = await store.get(convKey);
+        if (rawConv) conv = JSON.parse(rawConv);
+      } catch (_err) {
+        conv = null;
+      }
+      if (!conv || typeof conv !== "object" || !Array.isArray(conv.events)) {
+        conv = {
+          convId,
+          lastSeq: 0,
+          createdAtUtc: nowUtc,
+          updatedAtUtc: nowUtc,
+          metaEnvelope: null,
+          events: [],
+        };
+      }
+      if (metaEnvelope) {
+        conv.metaEnvelope = metaEnvelope;
+      }
+
+      const byId = new Map();
+      for (let i = 0; i < conv.events.length; i++) {
+        byId.set(conv.events[i].eventId, i);
+      }
+
+      let accepted = 0;
+      let updated = 0;
+      let skippedDuplicates = 0;
+      for (const item of validated) {
+        const existingIdx = byId.get(item.eventId);
+        if (existingIdx !== undefined) {
+          const prev = conv.events[existingIdx];
+          if (item.contentHash && prev.contentHash && prev.contentHash === item.contentHash) {
+            skippedDuplicates++;
+            continue;
+          }
+          if (item.replace) {
+            conv.lastSeq += 1;
+            conv.events[existingIdx] = {
+              seq: conv.lastSeq,
+              eventId: item.eventId,
+              kind: item.kind,
+              contentHash: item.contentHash,
+              tsMs: item.tsMs,
+              receivedAtUtc: nowUtc,
+              envelope: item.envelope,
+            };
+            updated++;
+            continue;
+          }
+          skippedDuplicates++;
+          continue;
+        }
+        conv.lastSeq += 1;
+        byId.set(item.eventId, conv.events.length);
+        conv.events.push({
+          seq: conv.lastSeq,
+          eventId: item.eventId,
+          kind: item.kind,
+          contentHash: item.contentHash,
+          tsMs: item.tsMs,
+          receivedAtUtc: nowUtc,
+          envelope: item.envelope,
+        });
+        accepted++;
+      }
+
+      if (conv.events.length > TRANSCRIPT_MAX_EVENTS_PER_CONV) {
+        conv.events = conv.events.slice(-TRANSCRIPT_MAX_EVENTS_PER_CONV);
+      }
+      conv.updatedAtUtc = nowUtc;
+
+      let index = await loadSwarmIndex(store, idxKey);
+      const summaryEntry = {
+        convId,
+        lastSeq: conv.lastSeq,
+        eventCount: conv.events.length,
+        createdAtUtc: conv.createdAtUtc,
+        updatedAtUtc: nowUtc,
+        metaEnvelope: conv.metaEnvelope,
+      };
+      index = index.filter((item) => item && item.convId !== convId);
+      index.unshift(summaryEntry);
+      if (index.length > TRANSCRIPT_MAX_CONVS) {
+        index = index.slice(0, TRANSCRIPT_MAX_CONVS);
+      }
+
+      await Promise.all([
+        store.put(convKey, JSON.stringify(conv), { expirationTtl: TRANSCRIPT_TTL_SECONDS }),
+        store.put(idxKey, JSON.stringify(index), { expirationTtl: TRANSCRIPT_TTL_SECONDS }),
+      ]);
+      return jsonResp({
+        ok: true,
+        convId,
+        accepted,
+        updated,
+        skippedDuplicates,
+        lastSeq: conv.lastSeq,
+        eventCount: conv.events.length,
+        updatedAtUtc: nowUtc,
+      });
+    }
+
+    // T4. List recent encrypted conversations
+    if (request.method === "GET" && path === "/v1/transcript/list") {
+      const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_CONVS, Number(url.searchParams.get("limit")) || 20));
+      const index = await loadSwarmIndex(store, idxKey);
+      return jsonResp({ ok: true, conversations: index.slice(0, limit), total: index.length });
+    }
+
+    // T5. Pull incremental encrypted events for a conversation
+    if (request.method === "GET" && path === "/v1/transcript/pull") {
+      const convId = sanitizeId(url.searchParams.get("convId"));
+      if (!convId) {
+        return jsonResp({ ok: false, error: "Missing convId query parameter." }, 400);
+      }
+      const afterSeq = Math.max(0, Number(url.searchParams.get("afterSeq")) || 0);
+      const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_EVENTS_PER_CONV, Number(url.searchParams.get("limit")) || 200));
+      const rawConv = await store.get(`${trPrefix}c:${convId}`);
+      if (!rawConv) {
+        return jsonResp({ ok: false, error: "Conversation not found or expired." }, 404);
+      }
+      const conv = JSON.parse(rawConv);
+      const allEvents = Array.isArray(conv.events) ? conv.events : [];
+      const filtered = allEvents.filter((ev) => Number(ev.seq) > afterSeq).slice(0, limit);
+      return jsonResp({
+        ok: true,
+        convId,
+        lastSeq: Number(conv.lastSeq) || 0,
+        eventCount: allEvents.length,
+        createdAtUtc: conv.createdAtUtc || null,
+        updatedAtUtc: conv.updatedAtUtc || null,
+        metaEnvelope: conv.metaEnvelope || null,
+        events: filtered,
+      });
+    }
+
+    // T6. Delete one conversation or clear all
+    if (request.method === "DELETE" && path === "/v1/transcript/delete") {
+      const deleteAll = url.searchParams.get("all") === "1";
+      const convId = sanitizeId(url.searchParams.get("convId"));
+      let index = await loadSwarmIndex(store, idxKey);
+      if (deleteAll) {
+        const deletes = index.map((item) => store.delete(`${trPrefix}c:${item.convId}`));
+        deletes.push(store.delete(idxKey));
+        await Promise.all(deletes);
+        return jsonResp({ ok: true, deleted: index.length });
+      }
+      if (!convId) {
+        return jsonResp({ ok: false, error: "Missing convId or all=1." }, 400);
+      }
+      const nextIndex = index.filter((item) => item && item.convId !== convId);
+      await Promise.all([
+        store.delete(`${trPrefix}c:${convId}`),
+        store.put(idxKey, JSON.stringify(nextIndex), { expirationTtl: TRANSCRIPT_TTL_SECONDS }),
+      ]);
+      return jsonResp({ ok: true, convId, deleted: true });
+    }
+
+    return jsonResp({ ok: false, error: "Unknown transcript endpoint." }, 404);
+  }
+
   // ==================== V5/V6 ZERO-SECRET ECDH SMART KNOCK (/v1/knock/*) ====================
   if (path.startsWith("/v1/knock/")) {
     if (path === "/v1/knock/poll" || path === "/v1/knock/approve" || path === "/v1/knock/deny") {
@@ -1394,6 +1695,7 @@ export default {
         supportsHotExec: true,
         supportsPresenceHistory: true,
         supportsVault: true,
+        supportsTranscripts: true,
         vaultConfigured,
         presenceOnlineTtlSec: AGENT_PRESENCE_TTL_SECONDS,
         presenceHistoryTtlSec: AGENT_PRESENCE_HISTORY_TTL_SECONDS,

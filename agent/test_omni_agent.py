@@ -1872,6 +1872,106 @@ class OmniAgentProtocolTests(unittest.TestCase):
                 pkt2 = fr.render_resume_packet(r2)
                 self.assertIn("AUTO_MIRROR|ok=True|head=4b6051d3|updated=1|deleted_orphans=1", pkt2)
 
+    def test_placeholder_secrets_rejected_and_single_key_env_example(self) -> None:
+        import local_capabilities as lcap
+
+        # 1-char placeholders like "T" from AI Studio popups must never poison runtime secret resolution
+        self.assertFalse(lcap._is_plausible_secret_value("CAVERN_RELAY_URL", "T"))
+        self.assertFalse(lcap._is_plausible_secret_value("CAVERN_RELAY_URL", "http://localhost:8787"))
+        self.assertTrue(lcap._is_plausible_secret_value("CAVERN_RELAY_URL", "https://cavern-live-relay.example.workers.dev"))
+        self.assertFalse(lcap._is_plausible_secret_value("GITHUB_TOKEN", "T"))
+        self.assertFalse(lcap._is_plausible_secret_value("CAVERN_BRIDGE_PAIR_SECRET", "short"))
+        self.assertTrue(lcap._is_plausible_secret_value("GITHUB_TOKEN", "ghp_1234567890abcdef"))
+        self.assertTrue(lcap._is_plausible_secret_value("CLOUDFLARE_API_TOKEN", "cf_token_1234567890"))
+
+        # .env.example must only prompt for CLOUDFLARE_API_TOKEN (Single-Key Vault)
+        repo_root = Path(__file__).resolve().parents[2]
+        env_lines = [
+            ln.strip() for ln in (repo_root / ".env.example").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertEqual(env_lines, ["CLOUDFLARE_API_TOKEN="])
+
+    def test_w65_tampermonkey_crypto_interop_and_antigravity_sqlite_sync(self) -> None:
+        import shutil
+        import sqlite3
+        import subprocess
+        import antigravity_chat_sync as agcs
+
+        # 1. Bit-for-bit Python <-> Tampermonkey JS v4 E2E crypto interop
+        if shutil.which("node"):
+            js_code = (
+                "const fs=require('fs'),vm=require('vm'),sb={globalThis:{},crypto:globalThis.crypto,"
+                "TextEncoder,TextDecoder,URL,Buffer,CompressionStream:globalThis.CompressionStream,"
+                "DecompressionStream:globalThis.DecompressionStream,Response:globalThis.Response};"
+                "sb.globalThis=sb;vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),sb);"
+                "const tm=sb.__CAVERN_TM_EXPORTS__;(async()=>{"
+                "const env=await tm.encryptEnvelopeV4(process.argv[2],'tr:ais_test:e1',{role:'model',text:'Oi',thinking:'CoT'});"
+                "const pyDec=await tm.decryptEnvelopeV4(process.argv[2],'tr:ais_test:py',JSON.parse(process.argv[3]));"
+                "console.log(JSON.stringify({env,pyDec}));})();"
+            )
+            py_env = proto.encrypt_envelope(self.KEY, "tr:ais_test:py", {"msg": "from-python"})
+            proc = subprocess.run(
+                ["node", "-e", js_code, str(AGENT_DIR / "aistudio_cloud_mirror.user.js"), self.KEY, json.dumps(py_env)],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            res = json.loads(proc.stdout.strip())
+            self.assertEqual(res["pyDec"], {"msg": "from-python"})
+            dec_in_py = proto.decrypt_envelope(self.KEY, "tr:ais_test:e1", res["env"])
+            self.assertEqual(dec_in_py, {"role": "model", "text": "Oi", "thinking": "CoT"})
+
+        # 2. QAS Q4: Sandboxed Antigravity SQLite + FTS5 + Protobuf + Kill K5 native-chat guard
+        with tempfile.TemporaryDirectory() as td:
+            ag_dir = Path(td) / "antigravity"
+            ag_dir.mkdir()
+            sum_db = ag_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(sum_db))
+            conn.executescript(
+                """
+                CREATE TABLE `conversation_summaries` (`conversation_id` text,`title` text NOT NULL DEFAULT "",`preview` text NOT NULL DEFAULT "",`step_count` integer NOT NULL DEFAULT 0,`last_modified_time` datetime NOT NULL,`workspace_uris` text NOT NULL,`status` text NOT NULL DEFAULT "",`source` text NOT NULL DEFAULT "",`project_id` text NOT NULL DEFAULT "",`agent_name` text NOT NULL DEFAULT "",`parent_conversation_id` text NOT NULL DEFAULT "",`nesting_depth` integer NOT NULL DEFAULT 0,`battle_id` text NOT NULL DEFAULT "",`winning_conversation_id` text NOT NULL DEFAULT "",`not_fully_idle` numeric NOT NULL DEFAULT false,`killed` numeric NOT NULL DEFAULT false,`last_user_input_time` datetime NOT NULL,`last_user_input_step_index` integer NOT NULL DEFAULT -1,`app_data_dir` text NOT NULL DEFAULT "",`raw_summary` blob,`group_id` text NOT NULL DEFAULT "",PRIMARY KEY (`conversation_id`));
+                CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED,chunk_index UNINDEXED,chunk_first_step UNINDEXED,chunk_last_step UNINDEXED,last_modified_time UNINDEXED,step_count UNINDEXED,last_step_created_at UNINDEXED,archived UNINDEXED,user_step_byte_offsets UNINDEXED,agent_step_byte_offsets UNINDEXED,title,workspace,project,user_body,agent_body,tokenize='unicode61 remove_diacritics 2');
+                INSERT INTO conversation_summaries VALUES ('native-uuid-1','Native Antigravity Chat','keep me untouched',10,'2026-11-30 10:00:00+00:00','["file:///root/.gemini/antigravity/scratch/Cavern"]','CASCADE_RUN_STATUS_IDLE','','proj-123','','',0,'','',0,0,'2026-11-30 10:00:00+00:00',9,'antigravity',X'0801','');
+                """
+            )
+            conn.commit()
+            native_before = conn.execute("SELECT * FROM conversation_summaries WHERE conversation_id='native-uuid-1'").fetchone()
+            conn.close()
+
+            conv = {
+                "convId": "ais_w65_demo",
+                "title": "Tampermonkey Parity Test",
+                "createdAtUtc": "2026-11-30T14:00:00Z",
+                "updatedAtUtc": "2026-11-30T14:05:00Z",
+                "events": [
+                    {"eventId": "t0", "role": "user", "text": "Comecar pelo tampermonkey", "thinking": "", "tsMs": 1796047200000},
+                    {"eventId": "t1", "role": "model", "text": "Pronto com E2E v4!", "thinking": "Analisando protobuf f20.f3", "tsMs": 1796047500000},
+                ],
+            }
+            out = agcs.sync_conversation_to_antigravity(conv, ag_dir)
+            self.assertTrue(out["ok"] and out["sqliteSynced"] and out["integrityOk"])
+            self.assertTrue(out["title"].startswith("[AI Studio] "))
+            self.assertTrue(Path(out["markdownPath"]).is_file())
+            self.assertIn("Analisando protobuf f20.f3", Path(out["markdownPath"]).read_text(encoding="utf-8"))
+
+            conn = sqlite3.connect(str(sum_db))
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("SELECT * FROM conversation_summaries WHERE conversation_id='native-uuid-1'").fetchone(), native_before)
+            fts_hits = conn.execute("SELECT conversation_id, chunk_index FROM conversations_fts WHERE conversations_fts MATCH 'tampermonkey' ORDER BY chunk_index").fetchall()
+            self.assertEqual(fts_hits, [(out["conversationUuid"], -1), (out["conversationUuid"], 0)])
+            # Kill K5 guard: colliding native title MUST abort without mutating row
+            conn.execute("UPDATE conversation_summaries SET title='Native Collision' WHERE conversation_id=?", (out["conversationUuid"],))
+            conn.commit()
+            conn.close()
+            with self.assertRaises(RuntimeError):
+                agcs.sync_conversation_to_antigravity(conv, ag_dir)
+
+            c_conn = sqlite3.connect(out["convDbPath"])
+            steps = c_conn.execute("SELECT idx, step_type, step_payload FROM steps ORDER BY idx").fetchall()
+            c_conn.close()
+            self.assertEqual([(s[0], s[1]) for s in steps], [(0, 14), (1, 15)])
+            self.assertIn(b"Analisando protobuf f20.f3", steps[1][2])
+            self.assertIn(b"Pronto com E2E v4!", steps[1][2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
