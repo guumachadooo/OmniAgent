@@ -9,10 +9,16 @@ namespace OmniAgentAndroid.Services;
 /// <summary>
 /// Pure parser and Android WebView CookieManager importer for Google session cookies
 /// exported locally by the Cavern Edge/Chrome MV3 extension (cavern_cookie_bundle_v1),
-/// standard Cookie-Editor / EditThisCookie JSON arrays, or raw Cookie headers.
-/// Never logs or persists cookie values.
+/// Tampermonkey GM_cookie, Cookie-Editor / EditThisCookie JSON arrays, Netscape cookies.txt,
+/// or raw Cookie headers. Never logs or persists cookie values.
 /// </summary>
 public static class GoogleSessionCookieImporter {
+    static readonly HashSet<string> GoogleAuthCookieNames = new(StringComparer.OrdinalIgnoreCase) {
+        "SID", "HSID", "SSID", "__Secure-1PSID", "__Secure-3PSID",
+        "OSID", "__Secure-OSID", "LSID", "__Host-1PLSID", "__Host-3PLSID",
+        "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+    };
+
     public sealed class ParsedCookie {
         public string Name { get; set; } = "";
         public string Value { get; set; } = "";
@@ -29,6 +35,7 @@ public static class GoogleSessionCookieImporter {
         public List<ParsedCookie> Accepted { get; } = new();
         public int RejectedDomainCount { get; set; }
         public int InvalidCount { get; set; }
+        public bool HasAuthCookies { get; set; }
         public string FormatName { get; set; } = "unknown";
         public string Error { get; set; } = "";
     }
@@ -38,6 +45,7 @@ public static class GoogleSessionCookieImporter {
         public int ImportedCount { get; set; }
         public int RejectedDomainCount { get; set; }
         public int InvalidCount { get; set; }
+        public bool HasAuthCookies { get; set; }
         public string FormatName { get; set; } = "unknown";
         public string Error { get; set; } = "";
     }
@@ -120,6 +128,10 @@ public static class GoogleSessionCookieImporter {
         if (t.StartsWith('[') && t.Contains("\"name\"", StringComparison.OrdinalIgnoreCase) && t.Contains("\"value\"", StringComparison.OrdinalIgnoreCase)) {
             return true;
         }
+        if (t.Contains("Netscape HTTP Cookie File", StringComparison.OrdinalIgnoreCase)
+            || (t.Contains('\t') && t.Contains("google.com", StringComparison.OrdinalIgnoreCase))) {
+            return true;
+        }
         return false;
     }
 
@@ -132,9 +144,12 @@ public static class GoogleSessionCookieImporter {
         string trimmed = rawText.Trim();
         if (trimmed.StartsWith('{') || trimmed.StartsWith('[')) {
             ParseJsonPayload(trimmed, res);
-            return res;
+        } else if (trimmed.Contains('\t') && (trimmed.Contains("google.com", StringComparison.OrdinalIgnoreCase) || trimmed.Contains("Netscape", StringComparison.OrdinalIgnoreCase))) {
+            ParseNetscapePayload(trimmed, res);
+        } else {
+            ParseRawHeaderFallback(trimmed, res);
         }
-        ParseRawHeaderFallback(trimmed, res);
+        res.HasAuthCookies = res.Accepted.Any(c => GoogleAuthCookieNames.Contains(c.Name));
         return res;
     }
 
@@ -202,6 +217,55 @@ public static class GoogleSessionCookieImporter {
             }
         } catch (Exception ex) {
             res.Error = $"Invalid JSON: {ex.Message}";
+        }
+    }
+
+    static void ParseNetscapePayload(string text, ParseResult res) {
+        res.FormatName = "netscape_cookies_txt";
+        string[] lines = text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string rawLine in lines) {
+            string line = rawLine.Trim();
+            if (line.Length == 0) {
+                continue;
+            }
+            bool httpOnly = false;
+            if (line.StartsWith("#HttpOnly_", StringComparison.OrdinalIgnoreCase)) {
+                httpOnly = true;
+                line = line[10..];
+            } else if (line.StartsWith('#')) {
+                continue;
+            }
+            string[] cols = line.Split('\t');
+            if (cols.Length < 7) {
+                res.InvalidCount++;
+                continue;
+            }
+            string domain = cols[0].Trim();
+            bool includeSubdomains = string.Equals(cols[1].Trim(), "TRUE", StringComparison.OrdinalIgnoreCase);
+            string path = SanitizePath(cols[2]);
+            bool secure = string.Equals(cols[3].Trim(), "TRUE", StringComparison.OrdinalIgnoreCase);
+            double? exp = double.TryParse(cols[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double expVal) && expVal > 0 ? expVal : null;
+            string name = cols[5].Trim();
+            string value = cols[6].Trim();
+
+            if (!IsSafeCookieName(name) || !IsSafeCookieValue(value)) {
+                res.InvalidCount++;
+                continue;
+            }
+            if (!IsAllowedGoogleDomain(domain)) {
+                res.RejectedDomainCount++;
+                continue;
+            }
+            res.Accepted.Add(new ParsedCookie {
+                Name = name,
+                Value = value,
+                Domain = domain.ToLowerInvariant(),
+                Path = path,
+                Secure = secure || name.StartsWith("__Secure-", StringComparison.Ordinal) || name.StartsWith("__Host-", StringComparison.Ordinal),
+                HttpOnly = httpOnly,
+                HostOnly = !includeSubdomains && !domain.StartsWith('.'),
+                ExpirationUnixSeconds = exp,
+            });
         }
     }
 
@@ -288,6 +352,7 @@ public static class GoogleSessionCookieImporter {
                 ImportedCount = 0,
                 RejectedDomainCount = parsed.RejectedDomainCount,
                 InvalidCount = parsed.InvalidCount,
+                HasAuthCookies = parsed.HasAuthCookies,
                 FormatName = parsed.FormatName,
                 Error = string.IsNullOrEmpty(parsed.Error) ? "No valid Google cookies found." : parsed.Error,
             };
@@ -312,12 +377,13 @@ public static class GoogleSessionCookieImporter {
             cm.Flush();
             OmniLogger.Info(
                 "QUAD",
-                $"Session cookies imported into WebView CookieManager: applied={applied}, format={parsed.FormatName}, skippedDomain={parsed.RejectedDomainCount}, invalid={parsed.InvalidCount}");
+                $"Session cookies imported into WebView CookieManager: applied={applied}, hasAuth={parsed.HasAuthCookies}, format={parsed.FormatName}, skippedDomain={parsed.RejectedDomainCount}, invalid={parsed.InvalidCount}");
             return new ImportResult {
                 Ok = applied > 0,
                 ImportedCount = applied,
                 RejectedDomainCount = parsed.RejectedDomainCount,
                 InvalidCount = parsed.InvalidCount,
+                HasAuthCookies = parsed.HasAuthCookies,
                 FormatName = parsed.FormatName,
             };
         } catch (Exception ex) {
@@ -327,6 +393,22 @@ public static class GoogleSessionCookieImporter {
                 FormatName = parsed.FormatName,
                 Error = ex.Message,
             };
+        }
+    }
+
+    /// <summary>
+    /// Clears all WebView session cookies cleanly (must be invoked only after user confirmation).
+    /// </summary>
+    public static void ClearWebViewSession() {
+        try {
+            CookieManager cm = CookieManager.Instance;
+            if (cm != null) {
+                cm.RemoveAllCookies(null);
+                cm.Flush();
+            }
+            OmniLogger.Info("QUAD", "Cleared Android WebView session cookies.");
+        } catch (Exception ex) {
+            OmniLogger.Error("QUAD", "Failed to clear WebView session cookies", ex);
         }
     }
 
