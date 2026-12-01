@@ -107,8 +107,8 @@ public static partial class QuadEmbeddedBridgeScript {
   window.__omniBridgeInstalled = true;
 
   var LIVE_HARVEST_MS = 150;
-  var DEBOUNCE_MS = 2000;
-  var LIVE_FLUSH_MAX_MS = 3500;
+  var DEBOUNCE_MS = 1200;
+  var LIVE_FLUSH_MAX_MS = 2200;
   var MAX_NET_SAMPLES = 16;
   var MAX_NET_BODY_BYTES = 262144;
   var MAX_THINKING_CHARS = 120000;
@@ -724,7 +724,8 @@ public static partial class QuadEmbeddedBridgeScript {
   }
 
   function isInterestingUrl(urlStr) {
-    var u = String(urlStr || "").toLowerCase();
+    var u = String(urlStr || "").toLowerCase().split("?")[0];
+    if (u.indexOf("google-analytics.com") !== -1 || u.indexOf("analytics.google.com") !== -1) return false;
     return u.indexOf("alkalimakersuite") !== -1 ||
            u.indexOf("clients6.google.com") !== -1 ||
            u.indexOf("googleapis.com") !== -1 ||
@@ -1131,6 +1132,7 @@ __OMNI_RPC_CONTROLS__
         }
         state.vaultDirty = true;
         scheduleLiveHarvest();
+        scheduleLiveFlush();
         scheduleDebouncedSync();
       });
       obs.observe(root, { childList: true, subtree: true, characterData: true });
@@ -1170,7 +1172,7 @@ __OMNI_RPC_CONTROLS__
           flushOutbox();
         }
         var sinceLastSync = Date.now() - (state.lastSyncAtMs || 0);
-        if (state.vaultDirty && !state.syncTimer && !state.liveFlushTimer && sinceLastSync >= 1800) {
+        if (state.vaultDirty && sinceLastSync >= 2000) {
           syncNow(false);
         }
       }

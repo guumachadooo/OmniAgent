@@ -94,7 +94,7 @@ public sealed partial class MainActivity : Activity {
         RegisterPredictiveBack();
         RequestInitialPermissions();
         if (Intent?.GetBooleanExtra(ExtraOpenQuad, false) == true) {
-            uiHandler.Post(OpenOrRevealQuadWorkspace);
+            uiHandler.Post(() => ShowQuadLaunchPicker());
         }
 
         // Zero-click Always-On automation off the UI thread so startup stays 120Hz silky smooth.
