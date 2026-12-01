@@ -130,7 +130,7 @@ public sealed class OmniApkFileProvider : ContentProvider {
             return null;
         }
         string name = uri.PathSegments[1] ?? "";
-        if (string.IsNullOrEmpty(name) || name.Contains('/') || name.Contains('\') || name.Contains("..")) {
+        if (string.IsNullOrEmpty(name) || name.Contains('/') || name.Contains('\\') || name.Contains("..")) {
             return null;
         }
         return Path.Combine(baseDir, name);
