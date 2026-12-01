@@ -4,6 +4,8 @@
     <item name="android:windowBackground">#080A10</item>
     <item name="android:colorPrimary">#387AFF</item>
     <item name="android:colorAccent">#387AFF</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
   </style>
 
   <!-- Pure invisible host for Samsung/Android native system BiometricPrompt bottom sheet (zero app window!) -->

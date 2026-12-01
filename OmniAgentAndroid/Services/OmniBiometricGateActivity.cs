@@ -130,7 +130,7 @@ public sealed class OmniBiometricGateActivity : Activity {
             Complete(true);
             return;
         }
-        Window?.DecorView?.Post(() => ShowBiometricPromptApi28(title, subtitle, desc));
+        Window?.DecorView?.Post(() => { if (OperatingSystem.IsAndroidVersionAtLeast(28)) { ShowBiometricPromptApi28(title, subtitle, desc); } });
     }
 
     void SuppressTransitions() {

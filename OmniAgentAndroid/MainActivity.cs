@@ -170,21 +170,15 @@ public sealed partial class MainActivity : Activity {
         if (Window == null) {
             return;
         }
-        if (OperatingSystem.IsAndroidVersionAtLeast(30)) {
-            Window.SetDecorFitsSystemWindows(false);
-        } else {
-#pragma warning disable CS0618, CA1422
-            Window.DecorView.SystemUiFlags =
-                SystemUiFlags.LayoutStable |
-                SystemUiFlags.LayoutFullscreen |
-                SystemUiFlags.LayoutHideNavigation;
-#pragma warning restore CS0618, CA1422
-        }
-        if (!OperatingSystem.IsAndroidVersionAtLeast(35)) {
+        if (OperatingSystem.IsAndroidVersionAtLeast(30) && !OperatingSystem.IsAndroidVersionAtLeast(35)) {
 #pragma warning disable CA1422
-            Window.SetStatusBarColor(Color.Transparent);
-            Window.SetNavigationBarColor(Color.Transparent);
+            Window.SetDecorFitsSystemWindows(false);
 #pragma warning restore CA1422
+        }
+        if (OperatingSystem.IsAndroidVersionAtLeast(30)) {
+            Window.InsetsController?.SetSystemBarsAppearance(
+                0,
+                (int)(WindowInsetsControllerAppearance.LightStatusBars | WindowInsetsControllerAppearance.LightNavigationBars));
         }
         if (OperatingSystem.IsAndroidVersionAtLeast(29)) {
             Window.NavigationBarContrastEnforced = false;

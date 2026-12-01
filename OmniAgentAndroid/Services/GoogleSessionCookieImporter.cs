@@ -51,7 +51,7 @@ public static class GoogleSessionCookieImporter {
     }
 
     /// <summary>
-    /// Strict domain allowlist: ONLY Google & AI Studio domains may receive imported cookies.
+    /// Strict domain allowlist: ONLY Google &amp; AI Studio domains may receive imported cookies.
     /// </summary>
     public static bool IsAllowedGoogleDomain(string rawDomain) {
         if (string.IsNullOrWhiteSpace(rawDomain)) {

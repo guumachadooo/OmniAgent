@@ -101,8 +101,10 @@ public sealed class QuadAiStudioActivity : Activity, IQuadActivityHost {
         useDesktopUa = store.QuadUseDesktopUa;
         ApplyKeepScreenOnFlag();
 
-        if (OperatingSystem.IsAndroidVersionAtLeast(30)) {
+        if (OperatingSystem.IsAndroidVersionAtLeast(30) && !OperatingSystem.IsAndroidVersionAtLeast(35)) {
+#pragma warning disable CA1422
             Window?.SetDecorFitsSystemWindows(false);
+#pragma warning restore CA1422
         }
 
         LinearLayout root = new(this) {
