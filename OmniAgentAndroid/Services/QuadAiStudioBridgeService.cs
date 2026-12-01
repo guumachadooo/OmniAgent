@@ -37,6 +37,7 @@ public sealed class QuadBridgeSnapshot {
 
 public interface IQuadActivityHost {
     void OnBridgeSnapshotChanged(QuadBridgeSnapshot snapshot);
+    void OnAuthExpiredDetected(int slotIndex, int httpStatus, string detail);
     void DispatchPromptToTile(int slotIndex, string promptText, string reason);
     void DispatchOpenUrlOnTile(int slotIndex, string url);
     void DispatchSetZoomPercent(int zoomPercent);
@@ -220,6 +221,14 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                     OmniSettingsStore.AppendActivity("QUAD", $"Auto-failover: sending \".\" to Tile T{nextSlot + 1}.");
                     host.DispatchPromptToTile(nextSlot, ".", "QUOTA_FAILOVER");
                 }
+                return;
+            }
+
+            if (msgType == "auth_expired") {
+                int stCode = root.TryGetProperty("status", out JsonElement stEl) && stEl.ValueKind == JsonValueKind.Number ? stEl.GetInt32() : 401;
+                string snippet = GetStr(root, "snippet");
+                OmniSettingsStore.AppendActivity("QUAD_AUTH", $"Tile T{slotIndex + 1} HTTP {stCode} auth expired: {snippet}");
+                host.OnAuthExpiredDetected(slotIndex, stCode, snippet);
                 return;
             }
 
@@ -653,7 +662,10 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                 hasStrictGoogleSid = jar.HasStrictGoogleSid,
                 hasStrictAccountsLsid = jar.HasStrictAccountsLsid,
                 hasAiStudioOsid = jar.HasAiStudioOsid,
+                hasGooglePsidTs = jar.HasGooglePsidTs,
+                hasGoogleClassicSid = jar.HasGoogleClassicSid,
                 hasCompleteSession = jar.HasCompleteSession,
+                hasFullAiStudioSession = jar.HasFullAiStudioSession,
                 googleCount = jar.GoogleNames.Count,
                 accountsCount = jar.AccountsNames.Count,
                 aiStudioCount = jar.AiStudioNames.Count,
@@ -689,7 +701,10 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                         hasStrictGoogleSid = jar.HasStrictGoogleSid,
                         hasStrictAccountsLsid = jar.HasStrictAccountsLsid,
                         hasAiStudioOsid = jar.HasAiStudioOsid,
+                        hasGooglePsidTs = jar.HasGooglePsidTs,
+                        hasGoogleClassicSid = jar.HasGoogleClassicSid,
                         hasCompleteSession = jar.HasCompleteSession,
+                        hasFullAiStudioSession = jar.HasFullAiStudioSession,
                         googleCount = jar.GoogleNames.Count,
                         accountsCount = jar.AccountsNames.Count,
                         aiStudioCount = jar.AiStudioNames.Count,

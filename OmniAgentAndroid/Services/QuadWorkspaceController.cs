@@ -750,7 +750,8 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
                 snap.LocalStatus.ToUpperInvariant(),
                 snap.ConnectedTiles,
                 snap.TotalSyncedTurns,
-                snap.TotalSyncedThoughts),
+                snap.TotalSyncedThoughts,
+                snap.TotalSyncUpdates),
             TextSize = 12f,
             Typeface = Typeface.DefaultBold,
         };
@@ -1156,13 +1157,30 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
                 ApplyBarButtonStyle(bridgeBtn, Color.ParseColor("#332312"), Color.ParseColor("#B45309"), Color.ParseColor("#FDE68A"));
                 return;
             }
-            if (snapshot.CloudStatus == "ok" || snapshot.TotalSyncedTurns > 0) {
-                bridgeBtn.Text = string.Format(S["QuadBridgePillOkFmt"], snapshot.TotalSyncedTurns);
+            if (snapshot.CloudStatus == "ok" || snapshot.TotalSyncedTurns > 0 || snapshot.TotalSyncUpdates > 0) {
+                bridgeBtn.Text = snapshot.TotalSyncUpdates > 0
+                    ? string.Format(S["QuadBridgePillLiveFmt"], snapshot.TotalSyncedTurns, snapshot.TotalSyncUpdates)
+                    : string.Format(S["QuadBridgePillOkFmt"], snapshot.TotalSyncedTurns);
                 ApplyBarButtonStyle(bridgeBtn, Color.ParseColor("#0F2E2A"), Color.ParseColor("#14B8A6"), Color.ParseColor("#CCFBF1"));
                 return;
             }
             bridgeBtn.Text = string.Format(S["QuadBridgePillIdleFmt"], snapshot.ConnectedTiles);
             ApplyBarButtonStyle(bridgeBtn, Color.ParseColor("#1C2333"), Color.ParseColor("#2E3852"), Color.ParseColor("#E6ECF8"));
+        });
+    }
+
+    public void OnAuthExpiredDetected(int slotIndex, int httpStatus, string detail) {
+        activity.RunOnUiThread(() => {
+            if (isDisposed || authBanner == null || authBannerText == null) {
+                return;
+            }
+            GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
+            string osidMark = jar.HasAiStudioOsid ? "✓" : "✗";
+            string tsMark = jar.HasGooglePsidTs ? "✓" : "✗";
+            authBannerText.Text = string.Format(S["QuadAuthExpiredFmt"], slotIndex + 1, httpStatus, osidMark, tsMark);
+            bannerDismissedManually = false;
+            authBanner.Visibility = ViewStates.Visible;
+            RefreshClipboardHintState();
         });
     }
 

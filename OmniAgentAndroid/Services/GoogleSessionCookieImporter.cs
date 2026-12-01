@@ -29,6 +29,14 @@ public static class GoogleSessionCookieImporter {
         "OSID", "__Secure-OSID", "__Host-OSID",
     };
 
+    static readonly HashSet<string> GooglePsidTsCookieNames = new(StringComparer.OrdinalIgnoreCase) {
+        "__Secure-1PSIDTS", "__Secure-3PSIDTS", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+    };
+
+    static readonly HashSet<string> GoogleClassicSidCookieNames = new(StringComparer.OrdinalIgnoreCase) {
+        "SID", "HSID",
+    };
+
     public sealed class ParsedCookie {
         public string Name { get; set; } = "";
         public string Value { get; set; } = "";
@@ -88,11 +96,15 @@ public static class GoogleSessionCookieImporter {
         public bool HasStrictGoogleSid { get; set; }
         public bool HasStrictAccountsLsid { get; set; }
         public bool HasAiStudioOsid { get; set; }
+        public bool HasGooglePsidTs { get; set; }
+        public bool HasGoogleClassicSid { get; set; }
         public bool HasCompleteSession => HasStrictGoogleSid && (HasStrictAccountsLsid || HasAiStudioOsid);
+        public bool HasFullAiStudioSession => HasStrictGoogleSid && HasStrictAccountsLsid && HasAiStudioOsid;
     }
 
     /// <summary>
-    /// Strict domain allowlist: ONLY Google &amp; AI Studio domains may receive imported cookies.
+    /// Broad Google/AI Studio/Cloud ecosystem allowlist (imports all available Google auth/API cookies at once,
+    /// while rejecting unrelated third-party domains).
     /// </summary>
     public static bool IsAllowedGoogleDomain(string rawDomain) {
         if (string.IsNullOrWhiteSpace(rawDomain)) {
@@ -105,7 +117,15 @@ public static class GoogleSessionCookieImporter {
         return dom == "google.com"
             || dom.EndsWith(".google.com", StringComparison.Ordinal)
             || dom == "google.com.br"
-            || dom.EndsWith(".google.com.br", StringComparison.Ordinal);
+            || dom.EndsWith(".google.com.br", StringComparison.Ordinal)
+            || dom == "googleapis.com"
+            || dom.EndsWith(".googleapis.com", StringComparison.Ordinal)
+            || dom == "gstatic.com"
+            || dom.EndsWith(".gstatic.com", StringComparison.Ordinal)
+            || dom == "googleusercontent.com"
+            || dom.EndsWith(".googleusercontent.com", StringComparison.Ordinal)
+            || dom == "withgoogle.com"
+            || dom.EndsWith(".withgoogle.com", StringComparison.Ordinal);
     }
 
     static bool IsSafeCookieName(string name) {
@@ -229,7 +249,53 @@ public static class GoogleSessionCookieImporter {
         res.HasAuthCookies = res.HasStrictGoogleSid || res.HasStrictAccountsLsid || res.HasAiStudioAuth;
     }
 
+    static List<string> SplitConcatenatedJsonChunks(string raw) {
+        List<string> chunks = new();
+        int depth = 0;
+        bool inStr = false;
+        bool esc = false;
+        int start = -1;
+        for (int i = 0; i < raw.Length; i++) {
+            char ch = raw[i];
+            if (inStr) {
+                if (esc) { esc = false; continue; }
+                if (ch == '\\') { esc = true; continue; }
+                if (ch == '"') { inStr = false; }
+                continue;
+            }
+            if (ch == '"') { inStr = true; continue; }
+            if (ch == '{' || ch == '[') {
+                if (depth == 0) start = i;
+                depth++;
+            } else if (ch == '}' || ch == ']') {
+                depth--;
+                if (depth == 0 && start >= 0) {
+                    chunks.Add(raw[start..(i + 1)]);
+                    start = -1;
+                } else if (depth < 0) {
+                    break;
+                }
+            }
+        }
+        if (chunks.Count == 0) chunks.Add(raw);
+        return chunks;
+    }
+
     static void ParseJsonPayload(string json, ParseResult res) {
+        List<string> chunks = SplitConcatenatedJsonChunks(json);
+        foreach (string chunk in chunks) {
+            ParseSingleJsonChunk(chunk, res);
+            if (!string.IsNullOrEmpty(res.Error) && chunks.Count == 1) {
+                return;
+            }
+        }
+        if (chunks.Count > 1 && res.Accepted.Count > 0) {
+            res.Error = "";
+            res.FormatName = "multi_json_bundle";
+        }
+    }
+
+    static void ParseSingleJsonChunk(string json, ParseResult res) {
         try {
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement root = doc.RootElement;
@@ -460,6 +526,10 @@ public static class GoogleSessionCookieImporter {
                 || audit.AiStudioNames.Any(n => StrictGoogleSidCookieNames.Contains(n));
             audit.HasStrictAccountsLsid = audit.AccountsNames.Any(n => StrictAccountsLsidCookieNames.Contains(n));
             audit.HasAiStudioOsid = audit.AiStudioNames.Any(n => AiStudioAuthCookieNames.Contains(n));
+            audit.HasGooglePsidTs = audit.GoogleNames.Any(n => GooglePsidTsCookieNames.Contains(n))
+                || audit.AiStudioNames.Any(n => GooglePsidTsCookieNames.Contains(n));
+            audit.HasGoogleClassicSid = audit.GoogleNames.Any(n => GoogleClassicSidCookieNames.Contains(n))
+                || audit.AiStudioNames.Any(n => GoogleClassicSidCookieNames.Contains(n));
         } catch (Exception ex) {
             OmniLogger.Warn("QUAD", $"CookieJarAudit warning: {ex.Message}");
         }

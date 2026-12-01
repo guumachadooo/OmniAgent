@@ -125,6 +125,7 @@ public static partial class QuadEmbeddedBridgeScript {
     outbox: [],
     netSamples: [],
     httpErrors: [],
+    lastAuthExpiredMs: 0,
     netTurnsBuffer: [],
     thoughtVault: {},
     timelineVault: {},
@@ -431,6 +432,8 @@ public static partial class QuadEmbeddedBridgeScript {
 
   var BUILD_MODEL_SPLIT_RE = /(?:\n|\s{2,})(?:(?:Gemini\s+[0-9][^\n]{0,40}(?:\s|\n)+(?:Running\s+for|Ran\s+for|Canceled|Cancelled|Executando|Conclu[ií]do|Cancelado|Thought\s+for|Pensou\s+por|summarize_auto))|(?:Running\s+for|Ran\s+for)\s+[\d.,]+\s*(?:s|sec|secs|m|min|mins|h)\b|(?:Executando\s+h[aá]|Conclu[ií]do\s+em)\s+[\d.,]+|(?:Thought|Pensou)\s+(?:for|por)\s+[\d.,]+\s*(?:s|sec|secs|second|seconds|segundo|segundos|m|min|mins|minute|minutes|minuto|minutos)|Thinking\s+Process|Processo\s+de\s+pensamento|Model\b|Checkpoint\b|Ran\s+command\b|Edited\s+file\b|Created\s+file\b|Read\s+file\b|Analyzed\s+)/i;
 
+  var MODEL_HEADER_ONLY_RE = /^(?:(?:Gemini\s+[0-9][^\n]{0,40}|Model|Assistant|spark|lightbulb|summarize_auto|Action\s+history|chevron_right|Hide\s+details|Show\s+details|Thought\s+for[^\n]{0,30}|Pensou\s+por[^\n]{0,30}|Running\s+for[^\n]{0,30}|Ran\s+for[^\n]{0,30}|Canceled|Cancelled)[\s\n]*)+$/i;
+
   function splitMergedBuildTurnText(rawText) {
     var clean = String(rawText || "").replace(/\r\n/g, "\n").trim();
     if (!clean) return null;
@@ -439,6 +442,7 @@ public static partial class QuadEmbeddedBridgeScript {
     var userPart = clean.slice(0, match.index).trim();
     var modelPart = clean.slice(match.index).trim();
     if (userPart.length < 2 || modelPart.length < 4) return null;
+    if (MODEL_HEADER_ONLY_RE.test(userPart)) return null;
     return { userText: userPart, modelText: modelPart };
   }
 
@@ -689,8 +693,8 @@ public static partial class QuadEmbeddedBridgeScript {
     return turns;
   }
 
-  function harvestLiveDomThoughtsNow() {
-    if (!state.mirrorEnabled) return;
+  function harvestLiveDomThoughtsNow(force) {
+    if (!state.mirrorEnabled && !force) return;
     try {
       var convId = extractConvIdFromUrl(window.location.href);
       var vault = getConvThoughtVault(convId);
@@ -790,14 +794,31 @@ public static partial class QuadEmbeddedBridgeScript {
   function recordHttpError(method, urlStr, status, rawText) {
     try {
       var snippet = redactSecrets(String(rawText || "").replace(/\s+/g, " ").trim()).slice(0, 180);
+      var stCode = Number(status) || 0;
+      var cleanPath = sanitizeUrlPath(urlStr);
+      var nowMs = Date.now();
       state.httpErrors.push({
         method: String(method || "GET").toUpperCase(),
-        path: sanitizeUrlPath(urlStr),
-        status: Number(status) || 0,
+        path: cleanPath,
+        status: stCode,
         snippet: snippet,
-        tsMs: Date.now()
+        tsMs: nowMs
       });
       if (state.httpErrors.length > 12) state.httpErrors.shift();
+      var isAuthErr = (stCode === 401 || /unauthorized_client|permission\s+denied|permiss[aã]o\s+negada/i.test(snippet)) &&
+        /(?:GenerateAccessToken|MakerSuiteService|alkalimakersuite|clients6\.google\.com)/i.test(cleanPath);
+      if (isAuthErr && (nowMs - (state.lastAuthExpiredMs || 0) >= 30000)) {
+        state.lastAuthExpiredMs = nowMs;
+        emitToNative({
+          type: "auth_expired",
+          slotIndex: state.slotIndex,
+          accountSlot: getAccountSlotLabel(),
+          status: stCode,
+          path: cleanPath,
+          snippet: snippet,
+          tsMs: nowMs
+        });
+      }
     } catch (_e) {}
   }
 
@@ -1061,13 +1082,13 @@ __OMNI_RPC_CONTROLS__
   }
 
   window.__omniForceSync = function (forceAll) {
-    harvestLiveDomThoughtsNow();
+    harvestLiveDomThoughtsNow(Boolean(forceAll));
     syncNow(Boolean(forceAll));
     return "ok";
   };
 
   window.__omniRequestXray = function () {
-    harvestLiveDomThoughtsNow();
+    harvestLiveDomThoughtsNow(true);
     emitToNative({
       type: "xray_report",
       slotIndex: state.slotIndex,

@@ -347,8 +347,8 @@ public static partial class QuadEmbeddedBridgeScript {
     var bestScore = -999;
     var candidates = [];
     var excludeAppBarRe = /\b(share|publish|remix|preview|visibility|settings|configura[cç][oõ]es|publicar|compartilhar|back|voltar|close|fechar|sign\s*in|account|profile|menu|more\s*options|code|fullscreen|refresh|reload|sync|device|bug|feedback|copy|download|edit|draw|suggestions|lightbulb|thumb_up|thumb_down|details|thought|thinking|skip\s+to\s+main)\b/i;
-    var excludeClsRe = /(model-name|toggle-btn|details-toggle-button|header-trigger|edit-tool-button|github-sync-button|suggestions-trigger|close-suggestions-button|mode-selector-button|send-button)/i;
-    var newChatLabelRe = /(new\s*chat|novo\s*chat|nova\s*conversa|chat\s*history|hist[oó]rico\s+de\s+chat|chat\s*sessions|switch\s*chat|threads|conversations|start\s*(a\s*)?new\s*chat|add\s*chat|reset\s*chat|clear\s*chat|reiniciar\s*chat|limpar\s*chat)/i;
+    var excludeClsRe = /(model-name|toggle-btn|details-toggle-button|header-trigger|edit-tool-button|github-sync-button|suggestions-trigger|close-suggestions-button|mode-selector-button|send-button|suggestion-card|\bchip\b)/i;
+    var newChatLabelRe = /(new\s*chat|novo\s*chat|nova\s*conversa|chat\s*history|hist[oó]rico\s+de\s+chat|chat\s*sessions|switch\s*chat|threads|conversations|start\s*(a\s*)?new\s*chat|reset\s*chat|clear\s*chat|reiniciar\s*chat|limpar\s*chat)/i;
 
     for (var i = 0; i < btns.length; i++) {
       var b = btns[i];
@@ -356,6 +356,8 @@ public static partial class QuadEmbeddedBridgeScript {
       if (isInsidePromptComposer(b) || isInsideChatTurnNode(b)) continue;
       var info = describeControl(b);
       if (excludeClsRe.test(info.cls)) continue;
+      if (info.rect && info.rect.y > Math.min(280, vh * 0.42)) continue;
+      if (/^design:/i.test(info.ariaLabel)) continue;
       var label = (info.ariaLabel + " " + info.title + " " + info.dataTestId + " " + info.text + " " + info.icon).trim();
       var hasNewChatLabel = newChatLabelRe.test(label);
       if (excludeAppBarRe.test(label) && !hasNewChatLabel) continue;
