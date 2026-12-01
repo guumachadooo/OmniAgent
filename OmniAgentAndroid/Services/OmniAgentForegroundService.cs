@@ -863,7 +863,7 @@ public sealed class OmniAgentForegroundService : Service {
                 case "quad_set_zoom":
                 case "quad_reload":
                 case "quad_xray":
-                    return await QuadAiStudioBridgeService.ExecuteRemoteCommandAsync(cmd, payload).ConfigureAwait(false);
+                    return await QuadAiStudioBridgeService.ExecuteRemoteCommandAsync(cmd, argsEl).ConfigureAwait(false);
 
                 case "open_cavernize": {
                     Intent launch = context.PackageManager?.GetLaunchIntentForPackage("hu.sbence.cavern.cavernize");
