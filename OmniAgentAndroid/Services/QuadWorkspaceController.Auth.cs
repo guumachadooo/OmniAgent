@@ -11,8 +11,8 @@ using Android.Widget;
 
 using AndroidX.WebKit;
 
-using OmniAgentAndroid.Theme;
-using OmniAgentAndroid.Views;
+using CavernizeAndroid.Theme;
+using CavernizeAndroid.Views;
 
 namespace OmniAgentAndroid.Services;
 
