@@ -28,13 +28,13 @@ public sealed class OmniAgentForegroundService : Service {
     const string ChannelId = "omni_agent_foreground";
     const string ActionStop = "hu.sbence.cavern.omniagent.ACTION_STOP";
 
-    const string DefaultAgentVersion = "2.3.25";
+    const string DefaultAgentVersion = "2.3.26";
 
     static string ResolveAgentVersion(Context context) {
         try {
             if (context?.PackageManager != null && !string.IsNullOrEmpty(context.PackageName)) {
                 Android.Content.PM.PackageInfo info = OperatingSystem.IsAndroidVersionAtLeast(33)
-                    ? context.PackageManager.GetPackageInfo(context.PackageName, Android.Content.PM.PackageManager.PackageInfoFlags.Of(0))
+                    ? context.PackageManager.GetPackageInfo(context.PackageName, Android.Content.PM.PackageManager.PackageInfoFlags.Of(0L))
 #pragma warning disable CA1422
                     : context.PackageManager.GetPackageInfo(context.PackageName, 0);
 #pragma warning restore CA1422
