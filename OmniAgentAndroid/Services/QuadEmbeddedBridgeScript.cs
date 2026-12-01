@@ -124,6 +124,7 @@ public static partial class QuadEmbeddedBridgeScript {
     nativePort: null,
     outbox: [],
     netSamples: [],
+    httpErrors: [],
     netTurnsBuffer: [],
     thoughtVault: {},
     timelineVault: {},
@@ -443,8 +444,13 @@ public static partial class QuadEmbeddedBridgeScript {
   // ==================== 4. DOM THOUGHT & TURN HARVESTER ====================
   var THOUGHT_SELECTORS = [
     "ms-thought-chunk",
+    "[class*='thought-content' i]",
+    "[class*='thought-body' i]",
+    "[class*='thinking-content' i]",
     "[class*='thought' i]",
     "[class*='thinking' i]",
+    "[class*='reasoning' i]",
+    "[class*='action-history' i]",
     "[data-testid*='thought' i]",
     "[aria-label*='thought' i]",
     "[aria-label*='thinking' i]",
@@ -523,6 +529,41 @@ public static partial class QuadEmbeddedBridgeScript {
         nodes = Array.prototype.slice.call(found);
         break;
       }
+    }
+    if (nodes.length === 0) {
+      // AI Studio Build fallback: locate turn cards anchored by button.model-name
+      try {
+        var modelBtns = doc.querySelectorAll("button.model-name");
+        if (modelBtns && modelBtns.length > 0) {
+          var seenCards = [];
+          for (var mb = 0; mb < modelBtns.length; mb++) {
+            var cur = modelBtns[mb];
+            var card = cur.parentElement;
+            for (var depth = 0; depth < 6 && cur && cur.parentElement; depth++) {
+              var parent = cur.parentElement;
+              var subModels = parent.querySelectorAll ? parent.querySelectorAll("button.model-name").length : 0;
+              if (subModels > 1) {
+                card = cur;
+                break;
+              }
+              card = cur;
+              cur = parent;
+            }
+            if (card && card.parentElement && card.parentElement.children && card.parentElement.children.length >= modelBtns.length) {
+              var listParent = card.parentElement;
+              for (var ch = 0; ch < listParent.children.length; ch++) {
+                var child = listParent.children[ch];
+                if (seenCards.indexOf(child) === -1) {
+                  seenCards.push(child);
+                }
+              }
+              break;
+            }
+            if (card && seenCards.indexOf(card) === -1) seenCards.push(card);
+          }
+          nodes = seenCards;
+        }
+      } catch (_e) {}
     }
     var turns = [];
     for (var idx = 0; idx < nodes.length; idx++) {
@@ -685,10 +726,26 @@ public static partial class QuadEmbeddedBridgeScript {
   function isInterestingUrl(urlStr) {
     var u = String(urlStr || "").toLowerCase();
     return u.indexOf("alkalimakersuite") !== -1 ||
+           u.indexOf("clients6.google.com") !== -1 ||
+           u.indexOf("googleapis.com") !== -1 ||
            u.indexOf("generativelanguage") !== -1 ||
            u.indexOf("generatecontent") !== -1 ||
            u.indexOf("batchexecute") !== -1 ||
            u.indexOf("aistudio.google.com") !== -1;
+  }
+
+  function recordHttpError(method, urlStr, status, rawText) {
+    try {
+      var snippet = redactSecrets(String(rawText || "").replace(/\s+/g, " ").trim()).slice(0, 180);
+      state.httpErrors.push({
+        method: String(method || "GET").toUpperCase(),
+        path: sanitizeUrlPath(urlStr),
+        status: Number(status) || 0,
+        snippet: snippet,
+        tsMs: Date.now()
+      });
+      if (state.httpErrors.length > 12) state.httpErrors.shift();
+    } catch (_e) {}
   }
 
   function recordNetworkSample(method, urlStr, status, rawText) {
@@ -733,15 +790,58 @@ public static partial class QuadEmbeddedBridgeScript {
           var method = (init && init.method) || (input && input.method) || "GET";
           return origFetch.apply(this, arguments).then(function (resp) {
             try {
-              if (state.mirrorEnabled && resp && resp.ok && isInterestingUrl(urlStr)) {
-                var clone = resp.clone();
-                clone.text().then(function (txt) {
-                  recordNetworkSample(method, urlStr, resp.status, txt);
-                }).catch(function () {});
+              if (resp && isInterestingUrl(urlStr)) {
+                if (!resp.ok) {
+                  var errClone = resp.clone();
+                  errClone.text().then(function (errTxt) {
+                    recordHttpError(method, urlStr, resp.status, errTxt);
+                  }).catch(function () {
+                    recordHttpError(method, urlStr, resp.status, "");
+                  });
+                } else if (state.mirrorEnabled) {
+                  var clone = resp.clone();
+                  clone.text().then(function (txt) {
+                    recordNetworkSample(method, urlStr, resp.status, txt);
+                  }).catch(function () {});
+                }
               }
             } catch (_e) {}
             return resp;
           });
+        };
+      }
+      if (typeof window.XMLHttpRequest === "function" && !window.__omniXhrHooked) {
+        window.__omniXhrHooked = true;
+        var origOpen = window.XMLHttpRequest.prototype.open;
+        var origSend = window.XMLHttpRequest.prototype.send;
+        window.XMLHttpRequest.prototype.open = function (method, url) {
+          try {
+            this.__omniMethod = String(method || "GET");
+            this.__omniUrl = String(url || "");
+          } catch (_e) {}
+          return origOpen.apply(this, arguments);
+        };
+        window.XMLHttpRequest.prototype.send = function () {
+          try {
+            if (!this.__omniErrBound) {
+              this.__omniErrBound = true;
+              this.addEventListener("loadend", function () {
+                try {
+                  var u = this.__omniUrl || this.responseURL || "";
+                  if (this.status >= 400 && isInterestingUrl(u)) {
+                    var bodyTxt = "";
+                    try {
+                      if (!this.responseType || this.responseType === "text") {
+                        bodyTxt = String(this.responseText || "");
+                      }
+                    } catch (_e2) {}
+                    recordHttpError(this.__omniMethod || "XHR", u, this.status, bodyTxt);
+                  }
+                } catch (_e3) {}
+              });
+            }
+          } catch (_e) {}
+          return origSend.apply(this, arguments);
         };
       }
     } catch (_e) {}
@@ -766,7 +866,7 @@ public static partial class QuadEmbeddedBridgeScript {
     } catch (_e) {}
     var report = {
       schemaVersion: 2,
-      capturedBy: "omniagent-quad/2.3.30",
+      capturedBy: "omniagent-quad/2.3.31",
       slotIndex: state.slotIndex,
       accountSlot: getAccountSlotLabel(),
       urlPath: sanitizeUrlPath(window.location.href),

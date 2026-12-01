@@ -27,6 +27,8 @@ public sealed class QuadBridgeSnapshot {
     public int TotalSyncedThoughts { get; init; }
     public int ConnectedTiles { get; init; }
     public int ZoomPercent { get; init; }
+    public bool UseDesktopUa { get; init; }
+    public int ExpandedTileIndex { get; init; } = -1;
     public string LastError { get; init; } = "";
     public string LastSyncUtc { get; init; } = "";
 }
@@ -36,12 +38,16 @@ public interface IQuadActivityHost {
     void DispatchPromptToTile(int slotIndex, string promptText, string reason);
     void DispatchOpenUrlOnTile(int slotIndex, string url);
     void DispatchSetZoomPercent(int zoomPercent);
+    void DispatchSetDesktopMode(bool desktopMode, int? zoomPercent, bool reload);
+    void DispatchExpandTile(int slotIndex);
     void DispatchReloadTile(int slotIndex);
     void DispatchRequestXrayAll();
     void DispatchForceSyncAll();
     void DispatchTileRpcCommand(int slotIndex, string requestId, string commandName, string argsJson, string fallbackJs);
     QuadTileInfo[] GetTileInfosSnapshot();
     int CurrentZoomPercent { get; }
+    bool CurrentUseDesktopUa { get; }
+    int CurrentExpandedTileIndex { get; }
 }
 
 /// <summary>
@@ -54,7 +60,7 @@ public interface IQuadActivityHost {
 /// for <see cref="OmniAgentForegroundService"/>.
 /// </summary>
 public sealed class QuadAiStudioBridgeService : IDisposable {
-    const string SourceTag = "omniagent-quad/2.3.30";
+    const string SourceTag = "omniagent-quad/2.3.31";
 
     static readonly object activeLock = new();
     static QuadAiStudioBridgeService activeInstance;
@@ -149,6 +155,8 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             TotalSyncedThoughts = totalSyncedThoughts,
             ConnectedTiles = connected,
             ZoomPercent = host.CurrentZoomPercent,
+            UseDesktopUa = host.CurrentUseDesktopUa,
+            ExpandedTileIndex = host.CurrentExpandedTileIndex,
             LastError = lastError,
             LastSyncUtc = lastSyncUtc,
         };
@@ -672,6 +680,36 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                 int pct = Math.Clamp(GetInt(payload, "zoom", 20), 15, 100);
                 inst.host.DispatchSetZoomPercent(pct);
                 return new { ok = true, cmd, zoom = pct };
+            }
+
+            case "quad_set_desktop": {
+                bool desktop = GetBool(payload, "desktop", true);
+                int? zoom = null;
+                if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("zoom", out JsonElement zEl) && zEl.ValueKind == JsonValueKind.Number && zEl.TryGetInt32(out int zVal)) {
+                    zoom = Math.Clamp(zVal, 15, 100);
+                }
+                bool uaChanged = inst.host.CurrentUseDesktopUa != desktop;
+                bool reload = GetBool(payload, "reload", uaChanged);
+                inst.host.DispatchSetDesktopMode(desktop, zoom, reload);
+                OmniSettingsStore.AppendActivity("QUAD", $"Remote quad_set_desktop: desktop={desktop}, zoom={(zoom?.ToString() ?? "unchanged")}, reload={reload}");
+                return new {
+                    ok = true,
+                    cmd,
+                    desktop,
+                    uaChanged,
+                    reload,
+                    zoom = zoom ?? inst.host.CurrentZoomPercent,
+                };
+            }
+
+            case "quad_expand_tile": {
+                int slot = GetInt(payload, "slot", -1);
+                if (slot < -1 || slot >= 4) {
+                    return new { ok = false, cmd, error = "Invalid slot (-1 for 2x2 grid, or 0..3 for 1x expand)." };
+                }
+                inst.host.DispatchExpandTile(slot);
+                OmniSettingsStore.AppendActivity("QUAD", slot < 0 ? "Remote quad_expand_tile: 2x2 grid" : $"Remote quad_expand_tile: 1x T{slot + 1}");
+                return new { ok = true, cmd, slot, expanded = slot >= 0 };
             }
 
             case "quad_reload": {

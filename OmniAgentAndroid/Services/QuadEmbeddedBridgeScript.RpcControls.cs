@@ -23,10 +23,73 @@ public static partial class QuadEmbeddedBridgeScript {
       }
       if (typeof el.getBoundingClientRect === "function") {
         var r = el.getBoundingClientRect();
-        if (r && (r.width <= 0 || r.height <= 0)) return false;
+        if (r && (r.width <= 0 || r.height <= 0)) {
+          var disp = "";
+          try { disp = (typeof window.getComputedStyle === "function" && window.getComputedStyle(el) && window.getComputedStyle(el).display) || ""; } catch (_e2) {}
+          if (disp === "contents" && el.firstElementChild && typeof el.firstElementChild.getBoundingClientRect === "function") {
+            var cr = el.firstElementChild.getBoundingClientRect();
+            if (!cr || cr.width <= 0 || cr.height <= 0) return false;
+          } else {
+            return false;
+          }
+        }
       }
     } catch (_e) {}
     return true;
+  }
+
+  function queryAllDeep(root, selector) {
+    var results = [];
+    var seen = [];
+    function walk(node, depth) {
+      if (!node || depth > 5) return;
+      try {
+        if (typeof node.querySelectorAll === "function") {
+          var found = node.querySelectorAll(selector);
+          for (var i = 0; i < found.length; i++) {
+            if (seen.indexOf(found[i]) === -1) {
+              seen.push(found[i]);
+              results.push(found[i]);
+            }
+          }
+          var all = node.querySelectorAll("*");
+          for (var j = 0; j < all.length && j < 400; j++) {
+            if (all[j] && all[j].shadowRoot) {
+              walk(all[j].shadowRoot, depth + 1);
+            }
+          }
+        }
+      } catch (_e) {}
+    }
+    walk(root || document, 0);
+    return results;
+  }
+
+  function triggerAngularClick(el) {
+    if (!el) return;
+    var target = el;
+    try {
+      if (String(el.tagName || "").toLowerCase() === "mat-select" && typeof el.querySelector === "function") {
+        var trig = el.querySelector(".mat-mdc-select-trigger, .mat-select-trigger");
+        if (trig) target = trig;
+      }
+    } catch (_e) {}
+    try { if (typeof target.focus === "function") target.focus(); } catch (_e) {}
+    try {
+      if (typeof PointerEvent === "function") {
+        target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, isPrimary: true, button: 0 }));
+      }
+    } catch (_e) {}
+    try {
+      if (typeof MouseEvent === "function") {
+        target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+        target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, button: 0 }));
+      }
+    } catch (_e) {}
+    try { target.click(); } catch (_e) {}
+    if (target !== el) {
+      try { el.click(); } catch (_e) {}
+    }
   }
 
   function isButtonDisabled(el) {
@@ -239,8 +302,7 @@ public static partial class QuadEmbeddedBridgeScript {
     var vw = window.innerWidth || 1000;
     var vh = window.innerHeight || 900;
     var geminiRect = findGeminiHeaderRect();
-    var btns = [];
-    try { btns = document.querySelectorAll("button, [role='button']"); } catch (_e) { btns = []; }
+    var btns = queryAllDeep(document, "button, [role='button'], [tabindex='0'], mat-icon, .material-symbols-outlined, .google-symbols");
     var best = null;
     var bestScore = -999;
     var candidates = [];
@@ -354,10 +416,57 @@ public static partial class QuadEmbeddedBridgeScript {
 
   function countDomTurns() {
     try {
-      return document.querySelectorAll("ms-chat-turn, [data-turn-role], [class*='chat-turn' i]").length;
+      var classic = document.querySelectorAll("ms-chat-turn, [data-turn-role], [class*='chat-turn' i]").length;
+      if (classic > 0) return classic;
+      return document.querySelectorAll("button.model-name").length;
     } catch (_e) {
       return 0;
     }
+  }
+
+  function collectVisibleErrors() {
+    var out = [];
+    var seen = {};
+    var errRe = /(permission\s+denied|canceled|cancelled|error|failed|denied|quota|limit|forbidden|unauthorized|erro|falhou|negada|cancelad)/i;
+    function scanNodes(nodes, requireLeaf) {
+      for (var i = 0; i < nodes.length && out.length < 8; i++) {
+        var n = nodes[i];
+        if (!isElementVisible(n)) continue;
+        if (requireLeaf && n.children && n.children.length > 2) continue;
+        var txt = redactSecrets(String(n.innerText || n.textContent || "").replace(/\s+/g, " ").trim());
+        if (txt.length < 6 || txt.length > 260) continue;
+        if (!errRe.test(txt)) continue;
+        if (!seen[txt]) {
+          seen[txt] = true;
+          out.push(txt);
+        }
+      }
+    }
+    try {
+      var sels = "[role='alert'], mat-snack-bar-container, .mat-mdc-snack-bar-container, [class*='error' i], [class*='canceled' i], [class*='banner' i]";
+      scanNodes(document.querySelectorAll(sels), false);
+      if (out.length === 0) {
+        scanNodes(document.querySelectorAll("p, span, div"), true);
+      }
+    } catch (_e) {}
+    return out;
+  }
+
+  function collectTopLeftControls() {
+    var out = [];
+    try {
+      var els = queryAllDeep(document, "button, a[href], [role='button'], [tabindex='0'], mat-icon, .material-symbols-outlined, .google-symbols");
+      for (var i = 0; i < els.length && out.length < 24; i++) {
+        var el = els[i];
+        if (!isElementVisible(el) || isInsideOverlay(el)) continue;
+        var info = describeControl(el);
+        var maxX = Math.max(580, Math.round((window.innerWidth || 1000) * 0.62));
+        if (info.rect.y >= 0 && info.rect.y <= 170 && info.rect.x >= 0 && info.rect.x <= maxX) {
+          out.push(info);
+        }
+      }
+    } catch (_e) {}
+    return out;
   }
 
   function collectCategorizedControls(mode) {
@@ -415,10 +524,13 @@ public static partial class QuadEmbeddedBridgeScript {
       headerButtons: controls.headerButtons,
       composerButtons: controls.composerButtons,
       openMenuItems: openMenu,
+      visibleErrors: collectVisibleErrors(),
+      recentHttpErrors: (state.httpErrors || []).slice(-6),
       viewport: { innerWidth: window.innerWidth || 0, innerHeight: window.innerHeight || 0 }
     };
     if (mode === "all_buttons") {
       result.allButtons = controls.allButtons;
+      result.topLeftControls = collectTopLeftControls();
     }
 
     function finish(res) {
@@ -730,6 +842,13 @@ public static partial class QuadEmbeddedBridgeScript {
 
   function closeSettingsOverlay() {
     try {
+      var directClose = document.querySelectorAll('button[aria-label="Close panel"], button[title="Close panel"], button[aria-label="Fechar painel"]');
+      for (var d = 0; d < directClose.length; d++) {
+        if (isElementVisible(directClose[d])) {
+          directClose[d].click();
+          return;
+        }
+      }
       var panel = findSettingsContainer();
       if (panel) {
         var btns = panel.querySelectorAll("button, [role='button']");
@@ -801,7 +920,20 @@ public static partial class QuadEmbeddedBridgeScript {
   function collectModelDropdownOptions(panel) {
     var out = [];
     var seen = [];
+    function addOpt(o) {
+      if (!o || !isElementVisible(o) || seen.indexOf(o) !== -1) return;
+      if (panel && typeof panel.contains === "function" && panel.contains(o)) return;
+      seen.push(o);
+      var info = describeControl(o);
+      if (!info.text && !info.ariaLabel) return;
+      out.push({ el: o, info: info });
+    }
     try {
+      var directOpts = document.querySelectorAll(".cdk-overlay-container mat-option, .cdk-overlay-pane mat-option, .mat-mdc-option, [role='listbox'] [role='option']");
+      for (var d = 0; d < directOpts.length && out.length < 40; d++) {
+        addOpt(directOpts[d]);
+      }
+      if (out.length > 0) return out;
       var containers = document.querySelectorAll(".cdk-overlay-pane [role='listbox'], .cdk-overlay-pane [role='menu'], .mat-mdc-select-panel, .mat-select-panel, [role='listbox'], [role='menu']");
       for (var c = 0; c < containers.length; c++) {
         var cont = containers[c];
@@ -809,15 +941,36 @@ public static partial class QuadEmbeddedBridgeScript {
         if (panel && cont === panel) continue;
         var opts = cont.querySelectorAll("mat-option, [role='option'], [role='menuitem'], button, li");
         for (var i = 0; i < opts.length && out.length < 40; i++) {
-          var o = opts[i];
-          if (!isElementVisible(o) || seen.indexOf(o) !== -1) continue;
-          seen.push(o);
-          var info = describeControl(o);
-          if (!info.text && !info.ariaLabel) continue;
-          out.push({ el: o, info: info });
+          addOpt(opts[i]);
         }
       }
     } catch (_e) {}
+    return out;
+  }
+
+  function collectModeOptions() {
+    var out = [];
+    var seen = [];
+    try {
+      var stops = document.querySelectorAll("button.mode-stop, [class*='mode-stop' i], [class*='mode-option' i]");
+      for (var s = 0; s < stops.length && out.length < 16; s++) {
+        var el = stops[s];
+        if (!isElementVisible(el) || seen.indexOf(el) !== -1) continue;
+        seen.push(el);
+        var info = describeControl(el);
+        if (!info.text && !info.ariaLabel) continue;
+        out.push({ el: el, info: info });
+      }
+      if (out.length > 0) return out;
+    } catch (_e) {}
+    var allOverlay = collectOpenOverlayMenuItems();
+    var settingsNoiseRe = /^(chat|share|publish|versions|github|integrations|secrets|close|close panel|scroll right|custom instructions)$/i;
+    for (var i = 0; i < allOverlay.length; i++) {
+      var item = allOverlay[i];
+      var lbl = String(item.info.text || item.info.ariaLabel || "").trim();
+      if (settingsNoiseRe.test(lbl) || item.info.tag === "mat-select") continue;
+      out.push(item);
+    }
     return out;
   }
 
@@ -958,16 +1111,21 @@ public static partial class QuadEmbeddedBridgeScript {
         return;
       }
 
-      try { modeBtn.el.click(); } catch (e) {
+      try { triggerAngularClick(modeBtn.el); } catch (e) {
         emitDone({ ok: false, status: "click_error", error: String(e && e.message || e) });
         return;
       }
 
       var openTs = Date.now();
+      var retriedModeClick = false;
       function pollModeMenu() {
-        var items = collectOpenOverlayMenuItems();
+        var items = collectModeOptions();
         if (items.length === 0) {
-          if ((Date.now() - openTs) >= 1200) {
+          if (!retriedModeClick && (Date.now() - openTs) >= 360) {
+            retriedModeClick = true;
+            try { triggerAngularClick(modeBtn.el); } catch (_e) {}
+          }
+          if ((Date.now() - openTs) >= 1400) {
             emitDone({
               ok: false,
               status: "mode_menu_not_opened",
@@ -1229,15 +1387,24 @@ public static partial class QuadEmbeddedBridgeScript {
 
         // Dropdown (mat-select / combobox / button)
         var prevModel = (selector.info && (selector.info.text || selector.info.ariaLabel)) || "";
-        try { selector.el.click(); } catch (e4) {
+        try { triggerAngularClick(selector.el); } catch (e4) {
           finishAndMaybeClose({ ok: false, status: "dropdown_click_error", error: String(e4 && e4.message || e4) });
           return;
         }
         var dropTs = Date.now();
+        var triedKeyOpen = false;
         function pollModelOptions() {
           var optsList = collectModelDropdownOptions(panel);
           if (optsList.length === 0) {
-            if ((Date.now() - dropTs) >= 1200) {
+            if (!triedKeyOpen && (Date.now() - dropTs) >= 350) {
+              triedKeyOpen = true;
+              try {
+                if (typeof selector.el.focus === "function") selector.el.focus();
+                selector.el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", keyCode: 40, bubbles: true, cancelable: true }));
+                selector.el.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", keyCode: 32, bubbles: true, cancelable: true }));
+              } catch (_e) {}
+            }
+            if ((Date.now() - dropTs) >= 1500) {
               finishAndMaybeClose({
                 ok: false,
                 status: "model_options_not_opened",

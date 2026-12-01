@@ -31,7 +31,9 @@ namespace OmniAgentAndroid.Services;
 /// and re-opening after close loads <see cref="DefaultQuadHomeUrl"/> immediately.
 /// </summary>
 public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDisposable {
-    public const string DefaultQuadHomeUrl = "https://aistudio.google.com/u/2/apps?source=user&tag=created-by-you";
+    public const string DefaultQuadHomeUrl = "https://aistudio.google.com/u/0/apps?source=user&tag=created-by-you";
+    public static string GetDefaultHomeUrlForSlot(int index) =>
+        $"https://aistudio.google.com/u/{Math.Clamp(index, 0, 3)}/apps?source=user&tag=created-by-you";
 
     public const int ReqStartupPermissions = 4201;
     public const int ReqWebViewPermission = 4202;
@@ -93,6 +95,8 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
 
     public View RootView => rootView;
     public int CurrentZoomPercent => zoomPercent;
+    public bool CurrentUseDesktopUa => useDesktopUa;
+    public int CurrentExpandedTileIndex => expandedTileIndex;
     public bool IsDisposed => isDisposed;
 
     public QuadWorkspaceController(
@@ -121,7 +125,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             }
         }, 650);
 
-        OmniLogger.Info("QUAD", $"Created persistent 4-WebView Quad 2x2 workspace (home={DefaultQuadHomeUrl}, zoom={zoomPercent}%, desktopUA={useDesktopUa})");
+        OmniLogger.Info("QUAD", $"Created persistent 4-WebView Quad 2x2 workspace (accounts=/u/0../u/3, zoom={zoomPercent}%, desktopUA={useDesktopUa})");
     }
 
     void BuildUi() {
@@ -387,7 +391,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
     }
 
     TileSlot BuildTile(int index) {
-        string homeUrl = DefaultQuadHomeUrl;
+        string homeUrl = GetDefaultHomeUrlForSlot(index);
         LinearLayout container = new(activity) {
             Orientation = Orientation.Vertical,
         };
@@ -412,7 +416,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { RightMargin = Dp(4) });
 
         TextView title = new(activity) {
-            Text = $"T{index + 1} /u/2",
+            Text = $"T{index + 1} /u/{index}",
             TextSize = 10.5f,
             Typeface = Typeface.DefaultBold,
         };
@@ -1178,6 +1182,22 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         });
     }
 
+    public void DispatchSetDesktopMode(bool desktopMode, int? newZoomPercent, bool reload) {
+        activity.RunOnUiThread(() => {
+            if (!isDisposed) {
+                SetDesktopMode(desktopMode, newZoomPercent, reload);
+            }
+        });
+    }
+
+    public void DispatchExpandTile(int slotIndex) {
+        activity.RunOnUiThread(() => {
+            if (!isDisposed) {
+                SetExpandedTile(slotIndex);
+            }
+        });
+    }
+
     public void DispatchReloadTile(int slotIndex) {
         activity.RunOnUiThread(() => {
             if (!isDisposed) {
@@ -1597,22 +1617,37 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         }
     }
 
-    void ToggleUserAgent() {
-        useDesktopUa = !useDesktopUa;
+    void ToggleUserAgent() => SetDesktopMode(!useDesktopUa, newZoomPercent: null, reload: true);
+
+    void SetDesktopMode(bool desktopMode, int? newZoomPercent, bool reload) {
+        bool uaChanged = useDesktopUa != desktopMode;
+        useDesktopUa = desktopMode;
         store.QuadUseDesktopUa = useDesktopUa;
-        uaBtn.Text = useDesktopUa ? S["QuadUaDesktop"] : S["QuadUaMobile"];
-        for (int i = 0; i < tiles.Length; i++) {
-            WebView wv = tiles[i]?.WebView;
-            if (wv == null) {
-                continue;
-            }
-            ApplyUserAgent(wv.Settings);
-            wv.Reload();
+        if (uaBtn != null) {
+            uaBtn.Text = useDesktopUa ? S["QuadUaDesktop"] : S["QuadUaMobile"];
         }
+        if (newZoomPercent.HasValue) {
+            SetZoomPercent(newZoomPercent.Value);
+        }
+        if (uaChanged || reload) {
+            for (int i = 0; i < tiles.Length; i++) {
+                WebView wv = tiles[i]?.WebView;
+                if (wv == null) {
+                    continue;
+                }
+                ApplyUserAgent(wv.Settings);
+                if (reload) {
+                    wv.Reload();
+                }
+            }
+        }
+        bridgeService?.NotifySettingsChanged();
     }
 
-    void ToggleExpandTile(int index) {
-        expandedTileIndex = expandedTileIndex == index ? -1 : index;
+    void ToggleExpandTile(int index) => SetExpandedTile(expandedTileIndex == index ? -1 : index);
+
+    void SetExpandedTile(int targetIndex) {
+        expandedTileIndex = targetIndex is >= 0 and < 4 ? targetIndex : -1;
         if (expandedTileIndex < 0) {
             rowTop.Visibility = ViewStates.Visible;
             rowBottom.Visibility = ViewStates.Visible;
@@ -1631,6 +1666,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         }
         // Re-apply synchronized desktop scale cleanly after layout settles (zero reload!)
         uiHandler.PostDelayed(ApplyViewportToAllTiles, 120);
+        bridgeService?.NotifySettingsChanged();
     }
 
     void OpenTileUrlDialog(int index) {
@@ -1661,7 +1697,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         LinearLayout acctRow = new(activity) { Orientation = Orientation.Horizontal };
         for (int u = 0; u < 4; u++) {
             int acctIdx = u;
-            Button acctBtn = MakeBarButton($"/u/{acctIdx}", primary: acctIdx == 2);
+            Button acctBtn = MakeBarButton($"/u/{acctIdx}", primary: acctIdx == index);
             acctBtn.Click += (_, _) => {
                 input.Text = $"https://aistudio.google.com/u/{acctIdx}/apps?source=user&tag=created-by-you";
             };
@@ -1688,8 +1724,8 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
                     ShowToast(S["QuadInvalidUrlToast"]);
                 }
             },
-            negativeText: "⌂ /u/2",
-            onNegative: () => slot.WebView.LoadUrl(DefaultQuadHomeUrl));
+            negativeText: $"⌂ /u/{index}",
+            onNegative: () => slot.WebView.LoadUrl(slot.HomeUrl));
     }
 
     void UpdateTileState(int index, Color dotColor, string url) {
@@ -1705,7 +1741,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             if (!string.IsNullOrWhiteSpace(url)) {
                 slot.LastUrl = url;
                 Match m = Regex.Match(url, @"/u/(\d+)");
-                string acct = m.Success ? $"/u/{m.Groups[1].Value}" : "/u/2";
+                string acct = m.Success ? $"/u/{m.Groups[1].Value}" : $"/u/{index}";
                 string host = "";
                 try {
                     host = new Uri(url).Host;

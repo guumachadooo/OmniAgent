@@ -880,6 +880,8 @@ public sealed class OmniAgentForegroundService : Service {
                 case "quad_send_prompt":
                 case "quad_open_url":
                 case "quad_set_zoom":
+                case "quad_set_desktop":
+                case "quad_expand_tile":
                 case "quad_reload":
                 case "quad_xray":
                 case "quad_inspect_dom":
