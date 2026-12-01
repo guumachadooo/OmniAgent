@@ -39,7 +39,7 @@ public interface IQuadActivityHost {
     void DispatchOpenUrlOnTile(int slotIndex, string url);
     void DispatchSetZoomPercent(int zoomPercent);
     void DispatchSetDesktopMode(bool desktopMode, int? zoomPercent, bool reload);
-    void DispatchExpandTile(int slotIndex);
+    void DispatchExpandTile(int slotIndex, bool closeOthers = false);
     void DispatchReloadTile(int slotIndex);
     void DispatchRequestXrayAll();
     void DispatchForceSyncAll();
@@ -60,7 +60,7 @@ public interface IQuadActivityHost {
 /// for <see cref="OmniAgentForegroundService"/>.
 /// </summary>
 public sealed class QuadAiStudioBridgeService : IDisposable {
-    const string SourceTag = "omniagent-quad/2.3.31";
+    const string SourceTag = "omniagent-quad/2.3.32";
 
     static readonly object activeLock = new();
     static QuadAiStudioBridgeService activeInstance;
@@ -704,10 +704,11 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
 
             case "quad_expand_tile": {
                 int slot = GetInt(payload, "slot", -1);
+                bool closeOthers = GetBool(payload, "closeOthers", false);
                 if (slot < -1 || slot >= 4) {
                     return new { ok = false, cmd, error = "Invalid slot (-1 for 2x2 grid, or 0..3 for 1x expand)." };
                 }
-                inst.host.DispatchExpandTile(slot);
+                inst.host.DispatchExpandTile(slot, closeOthers);
                 OmniSettingsStore.AppendActivity("QUAD", slot < 0 ? "Remote quad_expand_tile: 2x2 grid" : $"Remote quad_expand_tile: 1x T{slot + 1}");
                 return new { ok = true, cmd, slot, expanded = slot >= 0 };
             }

@@ -348,7 +348,7 @@ public sealed partial class MainActivity : Activity {
         SelectTab(TabHubIndex);
     }
 
-    void OpenOrRevealQuadWorkspace() {
+    void OpenOrRevealQuadWorkspace(int singleSlot = -1, bool closeOthers = false) {
         if (IsFinishing || IsDestroyed || quadOverlayHost == null) {
             return;
         }
@@ -358,10 +358,13 @@ public sealed partial class MainActivity : Activity {
                 this,
                 store,
                 onMinimizeRequested: MinimizeQuadWorkspace,
-                onCloseRequested: () => CloseQuadWorkspace(showToast: true, updateUi: true));
+                onCloseRequested: () => CloseQuadWorkspace(showToast: true, updateUi: true),
+                initialSingleSlot: singleSlot);
             quadOverlayHost.AddView(quadWorkspace.RootView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
             quadWorkspace.ApplyInsets(leftInsetPx, topInsetPx, rightInsetPx, Math.Max(bottomInsetPx, imeBottomInsetPx));
+        } else {
+            quadWorkspace.ConfigureOpenMode(singleSlot, closeOthers);
         }
 
         isQuadVisible = true;

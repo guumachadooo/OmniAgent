@@ -866,7 +866,7 @@ public static partial class QuadEmbeddedBridgeScript {
     } catch (_e) {}
     var report = {
       schemaVersion: 2,
-      capturedBy: "omniagent-quad/2.3.31",
+      capturedBy: "omniagent-quad/2.3.32",
       slotIndex: state.slotIndex,
       accountSlot: getAccountSlotLabel(),
       urlPath: sanitizeUrlPath(window.location.href),

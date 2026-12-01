@@ -47,6 +47,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         public int Index;
         public string HomeUrl;
         public string LastUrl = "";
+        public bool IsLoaded;
         public LinearLayout Container;
         public TextView StatusDot;
         public TextView TitleTv;
@@ -98,12 +99,25 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
     public bool CurrentUseDesktopUa => useDesktopUa;
     public int CurrentExpandedTileIndex => expandedTileIndex;
     public bool IsDisposed => isDisposed;
+    public int LoadedSlotCount {
+        get {
+            int n = 0;
+            for (int i = 0; i < tiles.Length; i++) {
+                if (tiles[i]?.IsLoaded == true) {
+                    n++;
+                }
+            }
+            return n;
+        }
+    }
+    public bool IsSlotLoaded(int index) => index >= 0 && index < tiles.Length && tiles[index]?.IsLoaded == true;
 
     public QuadWorkspaceController(
         Activity activity,
         OmniSettingsStore store,
         Action onMinimizeRequested,
-        Action onCloseRequested) {
+        Action onCloseRequested,
+        int initialSingleSlot = -1) {
         this.activity = activity ?? throw new ArgumentNullException(nameof(activity));
         this.store = store ?? throw new ArgumentNullException(nameof(store));
         this.onMinimizeRequested = onMinimizeRequested ?? (() => { });
@@ -114,7 +128,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
 
         BuildUi();
         bridgeService = new QuadAiStudioBridgeService(store, this);
-        LoadHomeAllTiles();
+        ConfigureOpenMode(initialSingleSlot, closeOthers: false);
         ApplyKeepScreenOnFlag(enable: true);
 
         // Proactively request missing Mic/Camera/Media permissions once so AI Studio voice & uploads work immediately
@@ -439,7 +453,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         head.AddView(reloadBtn);
 
         TextView homeBtn = MakeMiniIconBtn("⌂");
-        homeBtn.Click += (_, _) => tiles[index]?.WebView?.LoadUrl(tiles[index].HomeUrl);
+        homeBtn.Click += (_, _) => { if (tiles[index]?.WebView != null) { tiles[index].IsLoaded = true; tiles[index].WebView.LoadUrl(tiles[index].HomeUrl); } };
         head.AddView(homeBtn);
 
         TextView expandBtn = MakeMiniIconBtn("⤢");
@@ -1170,7 +1184,10 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             if (isDisposed || slotIndex < 0 || slotIndex >= tiles.Length) {
                 return;
             }
-            tiles[slotIndex]?.WebView?.LoadUrl(url);
+            if (tiles[slotIndex]?.WebView != null) {
+                tiles[slotIndex].IsLoaded = true;
+                tiles[slotIndex].WebView.LoadUrl(url);
+            }
         });
     }
 
@@ -1190,10 +1207,10 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         });
     }
 
-    public void DispatchExpandTile(int slotIndex) {
+    public void DispatchExpandTile(int slotIndex, bool closeOthers = false) {
         activity.RunOnUiThread(() => {
             if (!isDisposed) {
-                SetExpandedTile(slotIndex);
+                ConfigureOpenMode(slotIndex, closeOthers);
             }
         });
     }
@@ -1578,19 +1595,85 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
 
     void SendPromptToAllTiles(string promptText, string reason) {
         for (int i = 0; i < tiles.Length; i++) {
-            SendPromptToTile(i, promptText);
+            if (tiles[i]?.IsLoaded == true) {
+                SendPromptToTile(i, promptText);
+            }
         }
         if (promptText == "." && reason == "MANUAL_DOT") {
             ShowToast(S["QuadDotSentToast"]);
         }
     }
 
+    public void ConfigureOpenMode(int singleSlot, bool closeOthers) {
+        if (isDisposed) {
+            return;
+        }
+        if (singleSlot is >= 0 and < 4) {
+            if (closeOthers) {
+                for (int i = 0; i < tiles.Length; i++) {
+                    if (i != singleSlot && tiles[i]?.IsLoaded == true) {
+                        UnloadSlot(i);
+                    }
+                }
+            }
+            EnsureSlotLoaded(singleSlot);
+            SetExpandedTile(singleSlot);
+        } else {
+            EnsureAllTilesLoaded();
+            SetExpandedTile(-1);
+        }
+    }
+
+    void EnsureSlotLoaded(int index) {
+        if (index < 0 || index >= tiles.Length) {
+            return;
+        }
+        TileSlot slot = tiles[index];
+        if (slot?.WebView == null || slot.IsLoaded) {
+            return;
+        }
+        slot.IsLoaded = true;
+        slot.LastUrl = slot.HomeUrl;
+        slot.WebView.LoadUrl(slot.HomeUrl);
+    }
+
+    void EnsureAllTilesLoaded() {
+        for (int i = 0; i < tiles.Length; i++) {
+            EnsureSlotLoaded(i);
+        }
+    }
+
+    void UnloadSlot(int index) {
+        if (index < 0 || index >= tiles.Length) {
+            return;
+        }
+        TileSlot slot = tiles[index];
+        if (slot?.WebView == null) {
+            return;
+        }
+        slot.IsLoaded = false;
+        slot.LastUrl = "";
+        try {
+            slot.HostPort?.Close();
+        } catch {
+            // Best effort
+        }
+        slot.HostPort = null;
+        bridgeService?.MarkTileDisconnected(index);
+        slot.WebView.StopLoading();
+        slot.WebView.LoadUrl("about:blank");
+        slot.StatusDot.SetTextColor(OneUiTheme.FunctionalAmber);
+        slot.TitleTv.Text = $"T{index + 1} /u/{index}";
+    }
+
     void LoadHomeAllTiles() {
+        bool anyLoaded = LoadedSlotCount > 0;
         for (int i = 0; i < tiles.Length; i++) {
             WebView wv = tiles[i]?.WebView;
-            if (wv == null) {
+            if (wv == null || (anyLoaded && !tiles[i].IsLoaded)) {
                 continue;
             }
+            tiles[i].IsLoaded = true;
             tiles[i].LastUrl = tiles[i].HomeUrl;
             wv.LoadUrl(tiles[i].HomeUrl);
         }
@@ -1604,6 +1687,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         if (s?.WebView == null) {
             return;
         }
+        s.IsLoaded = true;
         if (string.IsNullOrWhiteSpace(s.WebView.Url) || s.WebView.Url == "about:blank" || IsAccountsLoginUrl(s.WebView.Url)) {
             s.WebView.LoadUrl(s.HomeUrl);
         } else {
@@ -1613,7 +1697,9 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
 
     void ReloadAllTiles() {
         for (int i = 0; i < tiles.Length; i++) {
-            ReloadSingleTile(i);
+            if (tiles[i]?.IsLoaded == true) {
+                ReloadSingleTile(i);
+            }
         }
     }
 
@@ -1636,7 +1722,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
                     continue;
                 }
                 ApplyUserAgent(wv.Settings);
-                if (reload) {
+                if (reload && tiles[i].IsLoaded) {
                     wv.Reload();
                 }
             }
@@ -1649,6 +1735,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
     void SetExpandedTile(int targetIndex) {
         expandedTileIndex = targetIndex is >= 0 and < 4 ? targetIndex : -1;
         if (expandedTileIndex < 0) {
+            EnsureAllTilesLoaded();
             rowTop.Visibility = ViewStates.Visible;
             rowBottom.Visibility = ViewStates.Visible;
             for (int i = 0; i < 4; i++) {
@@ -1656,6 +1743,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
                 tiles[i].ExpandBtn.Text = "⤢";
             }
         } else {
+            EnsureSlotLoaded(expandedTileIndex);
             bool inTop = expandedTileIndex < 2;
             rowTop.Visibility = inTop ? ViewStates.Visible : ViewStates.Gone;
             rowBottom.Visibility = inTop ? ViewStates.Gone : ViewStates.Visible;
@@ -1719,13 +1807,14 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             onPositive: () => {
                 string u = (input.Text ?? "").Trim();
                 if (u.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) {
+                    slot.IsLoaded = true;
                     slot.WebView.LoadUrl(u);
                 } else {
                     ShowToast(S["QuadInvalidUrlToast"]);
                 }
             },
             negativeText: $"⌂ /u/{index}",
-            onNegative: () => slot.WebView.LoadUrl(slot.HomeUrl));
+            onNegative: () => { slot.IsLoaded = true; slot.WebView.LoadUrl(slot.HomeUrl); });
     }
 
     void UpdateTileState(int index, Color dotColor, string url) {
@@ -1818,6 +1907,9 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         public override void OnPageStarted(WebView view, string url, Bitmap favicon) {
             base.OnPageStarted(view, url, favicon);
             owner.bridgeService?.MarkTileDisconnected(slotIndex);
+            if (string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase)) {
+                return;
+            }
             owner.UpdateTileState(slotIndex, OneUiTheme.FunctionalAmber, url);
             // Zero JS injection on Google sign-in pages (accounts.google.com)
             if (!IsGoogleAuthFlowUrl(url)) {
@@ -1827,6 +1919,9 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
 
         public override void OnPageFinished(WebView view, string url) {
             base.OnPageFinished(view, url);
+            if (string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase)) {
+                return;
+            }
             owner.UpdateTileState(slotIndex, OneUiTheme.FunctionalGreen, url);
             if (!IsGoogleAuthFlowUrl(url)) {
                 owner.InjectBridgeAndBindPort(view, slotIndex, url, bindPort: true);

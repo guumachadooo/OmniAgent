@@ -138,7 +138,7 @@ public sealed partial class MainActivity {
 
         LinearLayout row3 = MakeHRow();
         hubOpenQuadBtn = MakeActionPill(S["HubOpenQuadAiStudioBtn"], primary: true);
-        hubOpenQuadBtn.Click += (_, _) => OpenOrRevealQuadWorkspace();
+        hubOpenQuadBtn.Click += (_, _) => ShowQuadLaunchPicker();
         hubCloseQuadBtn = MakeActionPill("✕", primary: false, customFill: Color.ParseColor("#2B161C"), customText: Color.ParseColor("#FCA5A5"));
         hubCloseQuadBtn.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
         hubCloseQuadBtn.Visibility = ViewStates.Gone;
@@ -419,12 +419,132 @@ public sealed partial class MainActivity {
         }
     }
 
+    void ShowQuadLaunchPicker() {
+        if (IsFinishing || IsDestroyed) {
+            return;
+        }
+        QuadWorkspaceController active = (quadWorkspace != null && !quadWorkspace.IsDisposed) ? quadWorkspace : null;
+        int selectedSlot = 0;
+        if (active != null) {
+            if (active.CurrentExpandedTileIndex is >= 0 and < 4) {
+                selectedSlot = active.CurrentExpandedTileIndex;
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    if (active.IsSlotLoaded(i)) {
+                        selectedSlot = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        LinearLayout box = new(this) { Orientation = Orientation.Vertical };
+        box.SetPadding(Dp(6), Dp(2), Dp(6), Dp(4));
+
+        TextView sub = new(this) {
+            Text = S["QuadLauncherSubtitle"],
+            TextSize = 12.5f,
+        };
+        sub.SetTextColor(Color.ParseColor("#C4D2EE"));
+        sub.SetPadding(0, 0, 0, Dp(10));
+        box.AddView(sub);
+
+        TextView singleLbl = new(this) {
+            Text = S["QuadLauncherSingleSection"],
+            TextSize = 12f,
+            Typeface = Typeface.DefaultBold,
+        };
+        singleLbl.SetTextColor(Color.White);
+        singleLbl.SetPadding(0, 0, 0, Dp(6));
+        box.AddView(singleLbl);
+
+        LinearLayout acctRow = new(this) { Orientation = Orientation.Horizontal };
+        Button[] slotBtns = new Button[4];
+        CheckBox closeOthersCb = new(this) {
+            Text = S["QuadLauncherCloseOthersCheck"],
+            TextSize = 12f,
+            Checked = false,
+        };
+        closeOthersCb.SetTextColor(Color.ParseColor("#DCE6FF"));
+        closeOthersCb.SetPadding(Dp(4), Dp(10), 0, Dp(4));
+
+        void RefreshSelectionUi() {
+            bool hasOtherLoaded = false;
+            for (int i = 0; i < 4; i++) {
+                bool isLoaded = active?.IsSlotLoaded(i) == true;
+                bool isSel = i == selectedSlot;
+                if (isLoaded && !isSel) {
+                    hasOtherLoaded = true;
+                }
+                Button b = slotBtns[i];
+                b.Text = isLoaded ? $"● /u/{i}" : $"/u/{i}";
+                Color fill = isSel
+                    ? OneUiTheme.Primary
+                    : (isLoaded ? Color.ParseColor("#0F3B36") : Color.ParseColor("#1B2436"));
+                Color stroke = isSel
+                    ? Color.ParseColor("#93C5FD")
+                    : (isLoaded ? Color.ParseColor("#2DD4BF") : Color.ParseColor("#2D3A54"));
+                b.Background = OneUiTheme.CreateRippleRoundedDrawable(this, fill, 12f, stroke, isSel ? 1.5f : 1f);
+                b.SetTextColor(Color.White);
+            }
+            closeOthersCb.Visibility = hasOtherLoaded ? ViewStates.Visible : ViewStates.Gone;
+        }
+
+        for (int i = 0; i < 4; i++) {
+            int idx = i;
+            Button btn = new(this) {
+                TextSize = 12.5f,
+                Typeface = Typeface.DefaultBold,
+            };
+            btn.SetAllCaps(false);
+            btn.SetMinimumHeight(Dp(40));
+            btn.SetPadding(Dp(4), Dp(8), Dp(4), Dp(8));
+            btn.Click += (_, _) => {
+                selectedSlot = idx;
+                RefreshSelectionUi();
+            };
+            slotBtns[i] = btn;
+            LinearLayout.LayoutParams lp = new(0, ViewGroup.LayoutParams.WrapContent, 1f);
+            if (i < 3) {
+                lp.RightMargin = Dp(6);
+            }
+            acctRow.AddView(btn, lp);
+        }
+        box.AddView(acctRow);
+        box.AddView(closeOthersCb);
+
+        TextView keepNote = new(this) {
+            Text = S["QuadLauncherAll4KeepNote"],
+            TextSize = 11.5f,
+        };
+        keepNote.SetTextColor(Color.ParseColor("#8FA4CE"));
+        keepNote.SetPadding(0, Dp(8), 0, Dp(2));
+        box.AddView(keepNote);
+
+        RefreshSelectionUi();
+
+        OneUiModalDialog.Show(
+            this,
+            S["QuadLauncherTitle"],
+            customContent: box,
+            icon: OneUiIconType.Sparkles,
+            iconBadgeColor: OneUiTheme.Primary,
+            positiveText: S["QuadLauncherOpenSingleBtn"],
+            onPositive: () => OpenOrRevealQuadWorkspace(
+                singleSlot: selectedSlot,
+                closeOthers: closeOthersCb.Visibility == ViewStates.Visible && closeOthersCb.Checked),
+            negativeText: S["QuadLauncherOpenAll4Btn"],
+            onNegative: () => OpenOrRevealQuadWorkspace(singleSlot: -1, closeOthers: false));
+    }
+
     void RefreshQuadHubButtonState() {
         if (hubOpenQuadBtn == null) {
             return;
         }
         bool activeBg = quadWorkspace != null && !quadWorkspace.IsDisposed;
-        hubOpenQuadBtn.Text = activeBg ? S["HubQuadActiveResumeBtn"] : S["HubOpenQuadAiStudioBtn"];
+        hubOpenQuadBtn.Text = activeBg
+            ? string.Format(S["HubQuadActiveCountBtnFmt"], quadWorkspace.LoadedSlotCount)
+            : S["HubOpenQuadAiStudioBtn"];
         Color fill = activeBg ? Color.ParseColor("#0F766E") : OneUiTheme.Primary;
         Color stroke = activeBg ? Color.ParseColor("#2DD4BF") : OneUiTheme.WithAlpha(Color.White, 48);
         hubOpenQuadBtn.Background = OneUiTheme.CreateRippleRoundedDrawable(this, fill, OneUiTheme.EffectiveButtonCornerDp, stroke, 1f);

@@ -298,6 +298,14 @@ public sealed class OmniStrings {
         ["QuadNewChatOkToastFmt"] = "Started new chat on T{0}.",
         ["QuadNewChatBusyToastFmt"] = "T{0} is still running — wait until it finishes before starting a new chat.",
         ["QuadNewChatFailToastFmt"] = "Could not start new chat on T{0} ({1}).",
+        ["HubQuadActiveCountBtnFmt"] = "Quad · {0}/4 Active",
+        ["QuadLauncherTitle"] = "Open AI Studio",
+        ["QuadLauncherSubtitle"] = "Pick 1 account right here or open all 4 accounts (/u/0 – /u/3) at once:",
+        ["QuadLauncherSingleSection"] = "Open only 1 tab (pick account):",
+        ["QuadLauncherCloseOthersCheck"] = "Close other open tabs (unchecked = keep open hidden)",
+        ["QuadLauncherOpenSingleBtn"] = "Open 1 Tab",
+        ["QuadLauncherOpenAll4Btn"] = "Open All 4 (2×2)",
+        ["QuadLauncherAll4KeepNote"] = "Switching to all 4 keeps your open tab intact (no reload) and only loads the others.",
     };
 
     static Dictionary<string, string> CreatePortuguese() => new(StringComparer.Ordinal) {
@@ -564,5 +572,13 @@ public sealed class OmniStrings {
         ["QuadNewChatOkToastFmt"] = "Novo chat iniciado em T{0}.",
         ["QuadNewChatBusyToastFmt"] = "T{0} ainda está rodando — aguarde terminar antes de criar um novo chat.",
         ["QuadNewChatFailToastFmt"] = "Não foi possível criar novo chat em T{0} ({1}).",
+        ["HubQuadActiveCountBtnFmt"] = "Quad · {0}/4 Ativas",
+        ["QuadLauncherTitle"] = "Abrir AI Studio",
+        ["QuadLauncherSubtitle"] = "Escolha 1 conta direto por aqui ou abra todas as 4 contas (/u/0 – /u/3) de uma vez:",
+        ["QuadLauncherSingleSection"] = "Abrir só 1 aba (escolha a conta):",
+        ["QuadLauncherCloseOthersCheck"] = "Fechar as outras abas abertas (desmarcada = manter abertas sem mostrar)",
+        ["QuadLauncherOpenSingleBtn"] = "Abrir 1 Aba",
+        ["QuadLauncherOpenAll4Btn"] = "Abrir as 4 (2×2)",
+        ["QuadLauncherAll4KeepNote"] = "Mudar para as 4 abas mantém a aba já aberta intacta (sem recarregar) e só carrega as outras.",
     };
 }
