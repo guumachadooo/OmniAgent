@@ -397,6 +397,12 @@ public static class QuadEmbeddedBridgeScript {
     return { userText: userPart, modelText: modelPart };
   }
 
+  function getTimelineMaxSeq(tlArr) {
+    if (!Array.isArray(tlArr) || tlArr.length === 0) return 0;
+    var last = tlArr[tlArr.length - 1];
+    return last && typeof last.seq === "number" && isFinite(last.seq) ? last.seq : tlArr.length;
+  }
+
   function appendTimelineEvent(tlArr, kind, label, detail) {
     if (!Array.isArray(tlArr)) return;
     var cleanLabel = String(label || "").replace(/\s+/g, " ").trim().slice(0, 140);
@@ -404,13 +410,16 @@ public static class QuadEmbeddedBridgeScript {
     if (!cleanLabel && !cleanDetail) return;
     var last = tlArr.length > 0 ? tlArr[tlArr.length - 1] : null;
     if (last && last.kind === kind && last.label === cleanLabel && last.detail === cleanDetail) return;
+    var nextSeq = getTimelineMaxSeq(tlArr) + 1;
     tlArr.push({
+      seq: nextSeq,
       tsMs: Date.now(),
       kind: String(kind || "EVENT").slice(0, 24),
       label: cleanLabel,
       detail: cleanDetail
     });
     if (tlArr.length > 160) tlArr.splice(0, tlArr.length - 160);
+    state.vaultDirty = true;
   }
 
   function getConvThoughtVault(convId) {
@@ -749,7 +758,7 @@ public static class QuadEmbeddedBridgeScript {
     } catch (_e) {}
     var report = {
       schemaVersion: 2,
-      capturedBy: "omniagent-quad/2.3.0",
+      capturedBy: "omniagent-quad/2.3.27",
       slotIndex: state.slotIndex,
       accountSlot: getAccountSlotLabel(),
       urlPath: sanitizeUrlPath(window.location.href),
@@ -840,11 +849,26 @@ public static class QuadEmbeddedBridgeScript {
           break;
         }
       }
-      var fp = convId + "|" + turns.length + "|" + turns.map(function (t) {
-        return t.eventId + ":" + (t.text || "").length + ":" + (t.thinking || "").length + ":" + (t.quotaInterrupted ? 1 : 0);
-      }).join(",");
-      if (!forceAll && fp === state.lastFingerprint) return;
+      var tlSeq = getTimelineMaxSeq(tlVault);
+      var tailStart = Math.max(0, turns.length - 4);
+      var fpParts = [convId, String(turns.length), String(tlSeq)];
+      for (var k = tailStart; k < turns.length; k++) {
+        var tk = turns[k];
+        var txtStr = String((tk && tk.text) || "");
+        var thkStr = String((tk && tk.thinking) || "");
+        fpParts.push(
+          tk.eventId + ":" + txtStr.length + ":" + thkStr.length + ":" + (tk.quotaInterrupted ? 1 : 0) +
+          ":" + txtStr.slice(-48).replace(/\s+/g, " ") + ":" + thkStr.slice(-48).replace(/\s+/g, " ")
+        );
+      }
+      var fp = fpParts.join("|");
+      if (!forceAll && fp === state.lastFingerprint) {
+        state.vaultDirty = false;
+        return;
+      }
       state.lastFingerprint = fp;
+      state.vaultDirty = false;
+      state.lastSyncAtMs = Date.now();
 
       if (turns.length > 0) {
         emitToNative({
@@ -955,13 +979,14 @@ public static class QuadEmbeddedBridgeScript {
     } catch (_e) {}
   });
 
-  function startDomObserver() {
+  function ensureDomObserverAttached() {
     if (typeof MutationObserver === "undefined") return;
     var root = document.body || document.documentElement;
-    if (!root) {
-      setTimeout(startDomObserver, 400);
-      return;
-    }
+    if (!root) return;
+    if (state.domObserver && state.observedBody === root) return;
+    try {
+      if (state.domObserver) state.domObserver.disconnect();
+    } catch (_e) {}
     try {
       var obs = new MutationObserver(function (mutations) {
         if (!state.mirrorEnabled) return;
@@ -980,27 +1005,59 @@ public static class QuadEmbeddedBridgeScript {
                 if (tag.indexOf("thought") !== -1 || cls.indexOf("thought") !== -1 || cls.indexOf("thinking") !== -1) {
                   var txt = String(rn.innerText || rn.textContent || "");
                   var merged = mergeCapturedThinking(vault[targetId] || "", txt);
-                  if (merged) vault[targetId] = merged;
+                  if (merged) {
+                    vault[targetId] = merged;
+                    state.vaultDirty = true;
+                  }
                 }
               }
             }
           }
         }
+        state.vaultDirty = true;
         scheduleLiveHarvest();
         scheduleDebouncedSync();
       });
       obs.observe(root, { childList: true, subtree: true, characterData: true });
+      state.domObserver = obs;
+      state.observedBody = root;
     } catch (_e) {}
+  }
 
-    // Watch SPA URL navigation cleanly
+  function startDomObserver() {
+    if (typeof MutationObserver === "undefined") return;
+    var root = document.body || document.documentElement;
+    if (!root) {
+      setTimeout(startDomObserver, 400);
+      return;
+    }
+    ensureDomObserverAttached();
+
+    // Anti-stall 1.5s watchdog: self-heals MutationObserver, detects SPA navigation, harvests live thoughts & flushes dirty turns
     setInterval(function () {
+      ensureDomObserverAttached();
       var cur = String(window.location.href || "");
       if (cur !== state.lastUrl) {
         state.lastUrl = cur;
         state.lastFingerprint = "";
         state.xrayAutoSent = false;
+        state.vaultDirty = true;
         applyViewport(state.vpWidth, state.vpScale, true);
-        scheduleDebouncedSync();
+        if (state.mirrorEnabled) {
+          harvestLiveDomThoughtsNow();
+          scheduleDebouncedSync();
+        }
+        return;
+      }
+      if (state.mirrorEnabled) {
+        harvestLiveDomThoughtsNow();
+        if (state.nativePort && state.outbox && state.outbox.length > 0) {
+          flushOutbox();
+        }
+        var sinceLastSync = Date.now() - (state.lastSyncAtMs || 0);
+        if (state.vaultDirty && !state.syncTimer && !state.liveFlushTimer && sinceLastSync >= 1800) {
+          syncNow(false);
+        }
       }
     }, 1500);
   }

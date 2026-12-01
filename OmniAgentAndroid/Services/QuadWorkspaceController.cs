@@ -12,6 +12,7 @@ using Android.Views;
 using Android.Webkit;
 using Android.Widget;
 
+
 using CavernizeAndroid.Theme;
 using CavernizeAndroid.Views;
 
@@ -29,7 +30,7 @@ namespace OmniAgentAndroid.Services;
 /// Tabs are ONLY destroyed when the user explicitly clicks the Close button (or the host Activity finishes),
 /// and re-opening after close loads <see cref="DefaultQuadHomeUrl"/> immediately.
 /// </summary>
-public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
+public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDisposable {
     public const string DefaultQuadHomeUrl = "https://aistudio.google.com/u/2/apps?source=user&tag=created-by-you";
 
     public const int ReqStartupPermissions = 4201;
@@ -85,6 +86,8 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
     IValueCallback pendingFilePathCallback;
     Android.Net.Uri pendingCameraPhotoUri;
     Android.Net.Uri pendingCameraVideoUri;
+    Dialog activeLoginDialog;
+    WebView activeLoginWebView;
 
     static OmniStrings S => OmniStrings.Active;
 
@@ -260,7 +263,11 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
         closeBtn.Click += (_, _) => onCloseRequested();
         bar.AddView(closeBtn, BarLp(5));
 
-        pasteBtn = MakeBarButton(S["QuadPasteSessionBtn"], primary: true);
+        Button loginTopBtn = MakeBarButton(S["QuadLoginGoogleBtn"], primary: true);
+        loginTopBtn.Click += (_, _) => ShowGoogleLoginModal();
+        bar.AddView(loginTopBtn, BarLp(5));
+
+        pasteBtn = MakeBarButton(S["QuadPasteSessionBtn"], primary: false);
         pasteBtn.Click += (_, _) => OnPasteSessionClicked();
         bar.AddView(pasteBtn, BarLp(5));
 
@@ -322,7 +329,11 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
         };
         row.SetGravity(GravityFlags.CenterVertical);
 
-        authBannerImportBtn = MakeBarButton(S["QuadPasteSessionBtn"], primary: true);
+        Button bannerLoginBtn = MakeBarButton(S["QuadLoginGoogleBtn"], primary: true);
+        bannerLoginBtn.Click += (_, _) => ShowGoogleLoginModal();
+        row.AddView(bannerLoginBtn, BarLp(6));
+
+        authBannerImportBtn = MakeBarButton(S["QuadPasteSessionBtn"], primary: false);
         authBannerImportBtn.Click += (_, _) => OnPasteSessionClicked();
         row.AddView(authBannerImportBtn, BarLp(6));
 
@@ -488,24 +499,6 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
         wv.SetWebChromeClient(new QuadWebChromeClient(this));
     }
 
-    string BuildDynamicDesktopUserAgent() {
-        string raw = WebSettings.GetDefaultUserAgent(activity) ?? "";
-        Match m = Regex.Match(raw, @"Chrome/(\d+(?:\.\d+)*)");
-        string chromeVer = m.Success ? m.Groups[1].Value : "136.0.0.0";
-        return $"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chromeVer} Safari/537.36";
-    }
-
-    void ApplyUserAgent(WebSettings s) {
-        if (useDesktopUa) {
-            s.UserAgentString = BuildDynamicDesktopUserAgent();
-            return;
-        }
-        string raw = WebSettings.GetDefaultUserAgent(activity) ?? "";
-        string clean = raw.Replace("; wv)", ")");
-        clean = Regex.Replace(clean, @"Version/\d+(\.\d+)*\s*", "");
-        s.UserAgentString = clean;
-    }
-
     // ==================== SYNCHRONIZED VIEWPORT & ZOOM ENGINE ====================
 
     (int VirtualWidthPx, double FitScale) ComputeMetricsForTile(int slotIndex) {
@@ -528,6 +521,9 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
         }
         WebView wv = tiles[slotIndex]?.WebView;
         if (wv == null) {
+            return;
+        }
+        if (IsGoogleAuthFlowUrl(tiles[slotIndex]?.LastUrl) || IsGoogleAuthFlowUrl(wv.Url)) {
             return;
         }
         (int virtualW, double fitScale) = ComputeMetricsForTile(slotIndex);
@@ -635,6 +631,10 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
 
     void InjectBridgeAndBindPort(WebView view, int slotIndex, string url, bool bindPort) {
         if (isDisposed || view == null || slotIndex < 0 || slotIndex >= tiles.Length) {
+            return;
+        }
+        // CRITICAL: Never inject ANY JS or WebMessagePort on Google sign-in pages (accounts.google.com)
+        if (IsGoogleAuthFlowUrl(url) || IsGoogleAuthFlowUrl(view.Url)) {
             return;
         }
         (int virtualW, double fitScale) = ComputeMetricsForTile(slotIndex);
@@ -809,6 +809,12 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
         Button permBtn = MakeBarButton(S["QuadPermsGrantBtn"], primary: false);
         permBtn.Click += (_, _) => RequestMissingQuadPermissions(showAlreadyGrantedToast: true);
         box.AddView(permBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+
+        Button loginModalBtn = MakeBarButton(S["QuadLoginGoogleBtn"], primary: true);
+        loginModalBtn.Click += (_, _) => ShowGoogleLoginModal();
+        box.AddView(loginModalBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) {
+            TopMargin = Dp(8),
+        });
 
         Button clearBtn = MakeBarButton(S["QuadClearSessionBtn"], primary: false);
         ApplyBarButtonStyle(clearBtn, Color.ParseColor("#2B161C"), Color.ParseColor("#991B1B"), Color.ParseColor("#FCA5A5"));
@@ -1214,6 +1220,20 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
     static bool IsAccountsLoginUrl(string url) =>
         !string.IsNullOrWhiteSpace(url) && url.Contains("accounts.google.", StringComparison.OrdinalIgnoreCase);
 
+    static bool IsGoogleAuthFlowUrl(string url) {
+        if (string.IsNullOrWhiteSpace(url)) {
+            return false;
+        }
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri uri)) {
+            return url.Contains("accounts.google.", StringComparison.OrdinalIgnoreCase);
+        }
+        string host = (uri.Host ?? "").ToLowerInvariant();
+        return host.StartsWith("accounts.google.", StringComparison.Ordinal)
+            || host == "accounts.youtube.com"
+            || host == "gds.google.com"
+            || host == "signin.google.com";
+    }
+
     static bool IsTrustedGoogleBridgeUrl(string url) {
         if (string.IsNullOrWhiteSpace(url)) {
             return false;
@@ -1332,6 +1352,12 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
             TopMargin = Dp(12),
         });
 
+        Button loginHelpBtn = MakeBarButton(S["QuadLoginGoogleBtn"], primary: true);
+        loginHelpBtn.Click += (_, _) => ShowGoogleLoginModal();
+        box.AddView(loginHelpBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) {
+            TopMargin = Dp(10),
+        });
+
         OneUiModalDialog.Show(
             activity,
             S["QuadHelpTitle"],
@@ -1352,18 +1378,14 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
             icon: OneUiIconType.Lock,
             iconBadgeColor: OneUiTheme.FunctionalRed,
             positiveText: S["QuadClearSessionBtn"],
-            onPositive: () => {
-                GoogleSessionCookieImporter.ClearWebViewSession();
-                ShowToast(S["QuadSessionClearedToast"]);
-                LoadHomeAllTiles();
-            },
+            onPositive: () => _ = ClearWebViewSessionAndReloadAsync(),
             negativeText: S["CancelBtn"]);
     }
 
     void OnPasteSessionClicked() {
         string clip = ReadClipboardText();
         if (GoogleSessionCookieImporter.LooksLikeCookiePayload(clip)) {
-            ApplyCookieImportAndReload(clip, fromClipboard: true);
+            _ = ApplyCookieImportAndReloadAsync(clip, fromClipboard: true);
             return;
         }
         ShowManualPasteDialog(clip);
@@ -1404,38 +1426,63 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
             icon: OneUiIconType.Sparkles,
             iconBadgeColor: OneUiTheme.Primary,
             positiveText: S["QuadPasteImportBtn"],
-            onPositive: () => ApplyCookieImportAndReload(input.Text ?? "", fromClipboard: false),
+            onPositive: () => _ = ApplyCookieImportAndReloadAsync(input.Text ?? "", fromClipboard: false),
             negativeText: S["CancelBtn"]);
     }
 
-    void ApplyCookieImportAndReload(string rawPayload, bool fromClipboard) {
+    async Task ClearWebViewSessionAndReloadAsync() {
+        await GoogleSessionCookieImporter.ClearWebViewSessionAsync();
+        if (isDisposed) {
+            return;
+        }
+        activity.RunOnUiThread(() => {
+            if (isDisposed) {
+                return;
+            }
+            ShowToast(S["QuadSessionClearedToast"]);
+            LoadHomeAllTiles();
+        });
+    }
+
+    async Task ApplyCookieImportAndReloadAsync(string rawPayload, bool fromClipboard) {
         if (string.IsNullOrWhiteSpace(rawPayload)) {
             ShowToast(S["QuadSessionEmptyToast"]);
             return;
         }
-        GoogleSessionCookieImporter.ImportResult res = GoogleSessionCookieImporter.ImportIntoWebViewCookieManager(rawPayload);
-        if (!res.Ok) {
-            ShowToast(string.Format(S["QuadSessionInvalidFmt"], res.Error));
+        GoogleSessionCookieImporter.ImportResult res =
+            await GoogleSessionCookieImporter.ImportIntoWebViewCookieManagerAsync(rawPayload);
+        if (isDisposed) {
             return;
         }
-        if (fromClipboard) {
-            ClearClipboardBestEffort();
-        }
-        if (!res.HasAuthCookies) {
-            ShowToast(string.Format(S["QuadSessionNoAuthWarnFmt"], res.ImportedCount), longDuration: true);
-        } else {
-            string msg = string.Format(S["QuadSessionImportedFmt"], res.ImportedCount);
-            if (fromClipboard) {
-                msg += " · " + S["QuadClipboardClearedNote"];
+        activity.RunOnUiThread(() => {
+            if (isDisposed) {
+                return;
             }
-            ShowToast(msg);
-        }
-        bannerDismissedManually = false;
-        if (authBanner != null) {
-            authBanner.Visibility = ViewStates.Gone;
-        }
-        RefreshClipboardHintState();
-        LoadHomeAllTiles();
+            if (!res.Ok) {
+                ShowToast(string.Format(S["QuadSessionInvalidFmt"], res.Error));
+                return;
+            }
+            if (fromClipboard) {
+                ClearClipboardBestEffort();
+            }
+            if (!res.HasAuthCookies) {
+                ShowToast(string.Format(S["QuadSessionNoAuthWarnFmt"], res.ImportedCount), longDuration: true);
+            } else if (!res.HasAccountsAuth) {
+                ShowToast(string.Format(S["QuadSessionMissingAccountsWarnFmt"], res.ImportedCount), longDuration: true);
+            } else {
+                string msg = string.Format(S["QuadSessionImportedFmt"], res.ImportedCount);
+                if (fromClipboard) {
+                    msg += " · " + S["QuadClipboardClearedNote"];
+                }
+                ShowToast(msg);
+            }
+            bannerDismissedManually = false;
+            if (authBanner != null) {
+                authBanner.Visibility = ViewStates.Gone;
+            }
+            RefreshClipboardHintState();
+            LoadHomeAllTiles();
+        });
     }
 
     string ReadClipboardText() {
@@ -1663,6 +1710,7 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
         try { pendingFilePathCallback?.OnReceiveValue(null); } catch { }
         pendingFilePathCallback = null;
 
+        CloseActiveLoginModal(reloadQuadTiles: false);
         try { bridgeService?.Dispose(); } catch { }
         bridgeService = null;
 
@@ -1700,15 +1748,19 @@ public sealed class QuadWorkspaceController : IQuadActivityHost, IDisposable {
             base.OnPageStarted(view, url, favicon);
             owner.bridgeService?.MarkTileDisconnected(slotIndex);
             owner.UpdateTileState(slotIndex, OneUiTheme.FunctionalAmber, url);
-            // Early viewport & keep-alive injection before SPA finishes rendering
-            owner.InjectBridgeAndBindPort(view, slotIndex, url, bindPort: false);
+            // Zero JS injection on Google sign-in pages (accounts.google.com)
+            if (!IsGoogleAuthFlowUrl(url)) {
+                owner.InjectBridgeAndBindPort(view, slotIndex, url, bindPort: false);
+            }
         }
 
         public override void OnPageFinished(WebView view, string url) {
             base.OnPageFinished(view, url);
             owner.UpdateTileState(slotIndex, OneUiTheme.FunctionalGreen, url);
-            owner.InjectBridgeAndBindPort(view, slotIndex, url, bindPort: true);
-            owner.uiHandler.PostDelayed(() => owner.ApplyViewportToTile(slotIndex), 350);
+            if (!IsGoogleAuthFlowUrl(url)) {
+                owner.InjectBridgeAndBindPort(view, slotIndex, url, bindPort: true);
+                owner.uiHandler.PostDelayed(() => owner.ApplyViewportToTile(slotIndex), 350);
+            }
         }
 
         public override void OnReceivedError(WebView view, IWebResourceRequest request, WebResourceError error) {

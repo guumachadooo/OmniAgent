@@ -53,7 +53,7 @@ public interface IQuadActivityHost {
 /// for <see cref="OmniAgentForegroundService"/>.
 /// </summary>
 public sealed class QuadAiStudioBridgeService : IDisposable {
-    const string SourceTag = "omniagent-quad/2.3.0";
+    const string SourceTag = "omniagent-quad/2.3.27";
 
     static readonly object activeLock = new();
     static QuadAiStudioBridgeService activeInstance;
@@ -66,8 +66,10 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
     readonly CancellationTokenSource cts = new();
     readonly ConcurrentDictionary<string, string> sentHashes = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, int> sentThinkingLens = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, int> sentTextLens = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, string> thoughtVault = new(StringComparer.Ordinal);
     readonly SlotTelemetry[] slotState = [new(0), new(1), new(2), new(3)];
+    readonly SemaphoreSlim[] slotSyncGates = [new(1, 1), new(1, 1), new(1, 1), new(1, 1)];
 
     string cloudStatus = "idle";
     string localStatus = "idle";
@@ -198,7 +200,16 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             }
 
             if (msgType == "sync_turns") {
-                await UploadTurnsAsync(slotIndex, root, ct).ConfigureAwait(false);
+                SemaphoreSlim gate = slotSyncGates[slotIndex];
+                if (!await gate.WaitAsync(TimeSpan.FromSeconds(18), ct).ConfigureAwait(false)) {
+                    OmniLogger.Warn("QUAD_BRIDGE", $"Skipped overlapping sync_turns on T{slotIndex + 1} (gate busy >18s).");
+                    return;
+                }
+                try {
+                    await UploadTurnsAsync(slotIndex, root, ct).ConfigureAwait(false);
+                } finally {
+                    gate.Release();
+                }
             }
         } catch (Exception ex) {
             lastError = ex.Message;
@@ -281,7 +292,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
 
         List<object> cloudEvents = [];
         List<object> localEvents = [];
-        List<(string CacheKey, string Hash, int ThinkingLen)> pendingMarks = [];
+        List<(string CacheKey, string Hash, int ThinkingLen, int TextLen)> pendingMarks = [];
         int thoughtDelta = 0;
 
         foreach (JsonElement turn in turnsEl.EnumerateArray()) {
@@ -305,7 +316,8 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             }
 
             int prevSentThinkingLen = sentThinkingLens.TryGetValue(cacheKey, out int ptl) ? ptl : 0;
-            if (prevSentThinkingLen > 0 && effectiveThinking.Length < prevSentThinkingLen && !quotaInt) {
+            int prevSentTextLen = sentTextLens.TryGetValue(cacheKey, out int pxl) ? pxl : 0;
+            if (prevSentThinkingLen > 0 && effectiveThinking.Length < prevSentThinkingLen && !quotaInt && cleanText.Length <= prevSentTextLen) {
                 continue;
             }
 
@@ -365,7 +377,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                 envelope = env,
                 payload,
             });
-            pendingMarks.Add((cacheKey, contentHash, effectiveThinking.Length));
+            pendingMarks.Add((cacheKey, contentHash, effectiveThinking.Length, cleanText.Length));
             if (!string.IsNullOrEmpty(effectiveThinking)) {
                 thoughtDelta++;
             }
@@ -428,10 +440,13 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         }
 
         if (anyOk) {
-            foreach ((string cacheKey, string hash, int tLen) in pendingMarks) {
+            foreach ((string cacheKey, string hash, int tLen, int xLen) in pendingMarks) {
                 sentHashes[cacheKey] = hash;
                 if (!sentThinkingLens.TryGetValue(cacheKey, out int curLen) || tLen > curLen) {
                     sentThinkingLens[cacheKey] = tLen;
+                }
+                if (!sentTextLens.TryGetValue(cacheKey, out int curTxtLen) || xLen > curTxtLen) {
+                    sentTextLens[cacheKey] = xLen;
                 }
             }
             Interlocked.Add(ref totalSyncedTurns, pendingMarks.Count);
@@ -590,6 +605,8 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         object body,
         CancellationToken ct) {
         try {
+            using CancellationTokenSource reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(16));
             using HttpRequestMessage req = new(HttpMethod.Post, url);
             foreach (KeyValuePair<string, string> kv in headers) {
                 if (!string.IsNullOrEmpty(kv.Value)) {
@@ -599,7 +616,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             string json = JsonSerializer.Serialize(body);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            using HttpResponseMessage resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+            using HttpResponseMessage resp = await client.SendAsync(req, reqCts.Token).ConfigureAwait(false);
             return resp.IsSuccessStatusCode;
         } catch {
             return false;

@@ -26,6 +26,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Xamarin.AndroidX.WebKit" Version="1.14.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
     <AndroidAsset Update="Assets\fonts\sf_pro_android_ui.ttf" Condition="Exists('Assets\fonts\sf_pro_android_ui.ttf')" />
   </ItemGroup>
 </Project>
