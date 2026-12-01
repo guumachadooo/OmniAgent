@@ -388,12 +388,48 @@ public static partial class QuadEmbeddedBridgeScript {
   }
 
   var QUOTA_EXHAUSTED_RE = /(?:daily\s+(?:quota|limit|rate\s+limit)\s+(?:reached|exceeded)|you['\u2019]?ve\s+reached\s+(?:your|the)\s+(?:daily\s+)?(?:limit|quota)|quota\s+exceeded|rate\s+limit\s+exceeded|resource_exhausted|limite\s+di[aá]rio\s+(?:atingido|excedido)|cota\s+(?:di[aá]ria\s+)?(?:atingida|excedida)|atingiu\s+o\s+limite|try\s+again\s+tomorrow|tente\s+novamente\s+amanh[aã])/i;
+  var STRONG_QUOTA_BANNER_RE = /(?:you['\u2019]?ve\s+reached\s+(?:your|the)\s+(?:daily\s+)?(?:limit|quota)|voc[eê]\s+atingiu\s+o\s+limite\s+di[aá]rio|fa[cç]a\s+upgrade\s+para\s+continuar|upgrade\s+to\s+continue|daily\s+(?:quota|limit)\s+(?:reached|exceeded)|try\s+again\s+tomorrow|tente\s+novamente\s+amanh[aã])/i;
+  var PERMISSION_DENIED_RE = /(?:permission\s+denied|permiss[aã]o\s+negada|unauthorized_client|caller\s+does\s+not\s+have\s+permission)/i;
 
-  function detectQuotaExhaustion(text) {
-    return QUOTA_EXHAUSTED_RE.test(String(text || ""));
+  function isQuotaExcludedProse(el) {
+    var cur = el;
+    for (var d = 0; d < 8 && cur && cur.nodeType === 1; d++) {
+      var tag = String(cur.tagName || "").toLowerCase();
+      var cls = String(cur.className || "").toLowerCase();
+      if (tag === "pre" || tag === "code" || tag === "textarea" || tag === "input" || tag === "ms-code-block" ||
+          cls.indexOf("code-block") !== -1 || cls.indexOf("markdown") !== -1 ||
+          cls.indexOf("thought") !== -1 || cls.indexOf("thinking") !== -1 ||
+          cls.indexOf("terminal") !== -1 || cls.indexOf("command") !== -1) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
-  var BUILD_MODEL_SPLIT_RE = /\n(?:(?:Thought|Pensou)\s+(?:for|por)\s+[\d.,]+\s*(?:s|sec|secs|second|seconds|segundo|segundos|m|min|mins|minute|minutes|minuto|minutos)|Thinking\s+Process|Processo\s+de\s+pensamento|Model\b|Checkpoint\b|Ran\s+command\b|Edited\s+file\b|Created\s+file\b|Read\s+file\b|Analyzed\s+)/i;
+  function collectQuotaBannerText(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== "function") return "";
+    var parts = [];
+    try {
+      var nodes = rootEl.querySelectorAll("[role='alert'], mat-snack-bar-container, .mat-mdc-snack-bar-container, [class*='error' i], [class*='banner' i], [class*='quota' i], [class*='upgrade' i], [class*='canceled' i], [role='dialog']");
+      for (var i = 0; i < nodes.length && parts.length < 12; i++) {
+        var n = nodes[i];
+        if (!n || isQuotaExcludedProse(n)) continue;
+        var txt = String(n.innerText || n.textContent || "").replace(/\s+/g, " ").trim();
+        if (txt.length >= 6 && txt.length <= 420) parts.push(txt);
+      }
+    } catch (_e) {}
+    return parts.join("\n");
+  }
+
+  function detectQuotaExhaustion(text) {
+    var s = String(text || "").trim();
+    if (!s) return false;
+    if (PERMISSION_DENIED_RE.test(s) && !STRONG_QUOTA_BANNER_RE.test(s)) return false;
+    return QUOTA_EXHAUSTED_RE.test(s);
+  }
+
+  var BUILD_MODEL_SPLIT_RE = /(?:\n|\s{2,})(?:(?:Gemini\s+[0-9][^\n]{0,40}(?:\s|\n)+(?:Running\s+for|Ran\s+for|Canceled|Cancelled|Executando|Conclu[ií]do|Cancelado|Thought\s+for|Pensou\s+por|summarize_auto))|(?:Running\s+for|Ran\s+for)\s+[\d.,]+\s*(?:s|sec|secs|m|min|mins|h)\b|(?:Executando\s+h[aá]|Conclu[ií]do\s+em)\s+[\d.,]+|(?:Thought|Pensou)\s+(?:for|por)\s+[\d.,]+\s*(?:s|sec|secs|second|seconds|segundo|segundos|m|min|mins|minute|minutes|minuto|minutos)|Thinking\s+Process|Processo\s+de\s+pensamento|Model\b|Checkpoint\b|Ran\s+command\b|Edited\s+file\b|Created\s+file\b|Read\s+file\b|Analyzed\s+)/i;
 
   function splitMergedBuildTurnText(rawText) {
     var clean = String(rawText || "").replace(/\r\n/g, "\n").trim();
@@ -540,7 +576,20 @@ public static partial class QuadEmbeddedBridgeScript {
             var cur = modelBtns[mb];
             var card = cur.parentElement;
             for (var depth = 0; depth < 6 && cur && cur.parentElement; depth++) {
+              if (depth > 0 && /(?:turn-card|chat-turn|message-turn|turn-container)/i.test(String(cur.className || ""))) {
+                card = cur;
+                break;
+              }
               var parent = cur.parentElement;
+              var pTag = String(parent.tagName || "").toUpperCase();
+              if (parent === doc.body || parent === doc.documentElement || pTag === "BODY" || pTag === "HTML" || pTag === "MAIN") {
+                card = cur;
+                break;
+              }
+              if (parent.querySelector && parent.querySelector("textarea, [contenteditable='true']")) {
+                card = cur;
+                break;
+              }
               var subModels = parent.querySelectorAll ? parent.querySelectorAll("button.model-name").length : 0;
               if (subModels > 1) {
                 card = cur;
@@ -549,10 +598,12 @@ public static partial class QuadEmbeddedBridgeScript {
               card = cur;
               cur = parent;
             }
-            if (card && card.parentElement && card.parentElement.children && card.parentElement.children.length >= modelBtns.length) {
-              var listParent = card.parentElement;
-              for (var ch = 0; ch < listParent.children.length; ch++) {
-                var child = listParent.children[ch];
+            var lp = card ? card.parentElement : null;
+            var lpTag = lp ? String(lp.tagName || "").toUpperCase() : "";
+            var lpSafe = !!(lp && lp !== doc.body && lp !== doc.documentElement && lpTag !== "BODY" && lpTag !== "HTML" && !(lp.querySelector && lp.querySelector("textarea, [contenteditable='true']")));
+            if (lpSafe && lp.children && lp.children.length >= modelBtns.length && modelBtns.length > 1) {
+              for (var ch = 0; ch < lp.children.length; ch++) {
+                var child = lp.children[ch];
                 if (seenCards.indexOf(child) === -1) {
                   seenCards.push(child);
                 }
@@ -586,7 +637,8 @@ public static partial class QuadEmbeddedBridgeScript {
       if (!rawText && !domThinking) continue;
 
       var baseId = String(el.getAttribute("id") || el.getAttribute("data-turn-id") || ("dom_" + idx));
-      var quotaHit = detectQuotaExhaustion(rawText);
+      var turnBannerText = collectQuotaBannerText(el);
+      var quotaHit = detectQuotaExhaustion(turnBannerText) || STRONG_QUOTA_BANNER_RE.test(rawText.slice(-500));
 
       // AI Studio Build often merges User + Model into one card; split cleanly
       var split = splitMergedBuildTurnText(rawText);
@@ -655,13 +707,13 @@ public static partial class QuadEmbeddedBridgeScript {
           scheduleLiveFlush();
         }
       }
-      // Immediate quota exhaustion watch
-      var bodyTail = String((document.body && document.body.innerText) || "").slice(-3500);
-      if (bodyTail.length !== state.lastQuotaTextLen && detectQuotaExhaustion(bodyTail)) {
-        state.lastQuotaTextLen = bodyTail.length;
+      // Immediate quota exhaustion watch (scoped strictly to UI alert/banner/dialog nodes, never chat prose)
+      var quotaBanner = collectQuotaBannerText(document);
+      if (quotaBanner && quotaBanner.length !== state.lastQuotaTextLen && detectQuotaExhaustion(quotaBanner)) {
+        state.lastQuotaTextLen = quotaBanner.length;
         if (!state.quotaNotifiedForConv[convId]) {
           state.quotaNotifiedForConv[convId] = Date.now();
-          appendTimelineEvent(tlVault, "QUOTA_EXHAUSTED", "AI Studio quota limit detected", bodyTail.slice(-180));
+          appendTimelineEvent(tlVault, "QUOTA_EXHAUSTED", "AI Studio quota limit detected", quotaBanner.slice(-180));
           emitToNative({
             type: "quota_exhausted",
             slotIndex: state.slotIndex,

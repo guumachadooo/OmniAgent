@@ -267,8 +267,34 @@ public static partial class QuadEmbeddedBridgeScript {
         var label = (info.ariaLabel + " " + info.title + " " + info.text).trim();
         var isStopLabel = /\b(stop(\s+(generating|response|run|generation))?|cancel(\s+(run|generation|response))?|abort|parar(\s+gera[cç][aã]o)?|interromper)\b/i.test(label);
         var isStopIcon = /^(stop|stop_circle|cancel_presentation|square)$/.test(info.icon);
-        if (isStopLabel || (isStopIcon && isInsidePromptComposer(b))) {
-          signals.push("stop_button:" + (info.ariaLabel || info.icon || info.text).slice(0, 40));
+        var inComp = isInsidePromptComposer(b);
+        var isBuildSendStopSvg = false;
+        if (inComp && !info.disabled && !info.icon && !info.text && String(b.className || "").toLowerCase().indexOf("send-button") !== -1) {
+          var inp = findPromptInputEl();
+          var inpTxt = inp ? String((inp.value !== undefined ? inp.value : inp.textContent) || "").trim() : "";
+          if (!inpTxt) isBuildSendStopSvg = true;
+        }
+        if (isStopLabel || (isStopIcon && inComp) || isBuildSendStopSvg) {
+          signals.push("stop_button:" + (isBuildSendStopSvg ? "send_stop_svg" : (info.ariaLabel || info.icon || info.text).slice(0, 40)));
+          break;
+        }
+      }
+      if (signals.length === 0) {
+        var vwRun = window.innerWidth || 1000;
+        var runRe = /^(?:running\s+for\s+\d+|executando\s+h[aá]\s+\d+|thinking\.{2,3}|pensando\.{2,3})/i;
+        var runNodes = document.querySelectorAll("[class*='status' i], [class*='running' i], [class*='timer' i], [class*='duration' i], span, div");
+        for (var rIdx = 0; rIdx < runNodes.length && rIdx < 500; rIdx++) {
+          var rn = runNodes[rIdx];
+          if (!isElementVisible(rn) || isInsideOverlay(rn) || isInsideProseOrCode(rn)) continue;
+          if (rn.children && rn.children.length > 2) continue;
+          var rTxt = String(rn.innerText || rn.textContent || "").replace(/\s+/g, " ").trim();
+          if (rTxt.length < 8 || rTxt.length > 64) continue;
+          if (!runRe.test(rTxt)) continue;
+          if (typeof rn.getBoundingClientRect === "function") {
+            var rRect = rn.getBoundingClientRect();
+            if (vwRun >= 600 && rRect && rRect.left > vwRun * 0.65) continue;
+          }
+          signals.push("running_timer:" + rTxt.slice(0, 40));
           break;
         }
       }
@@ -298,38 +324,57 @@ public static partial class QuadEmbeddedBridgeScript {
     };
   }
 
+  function isInsideChatTurnNode(el) {
+    var cur = el;
+    for (var d = 0; d < 8 && cur && cur.nodeType === 1; d++) {
+      var tag = String(cur.tagName || "").toLowerCase();
+      var cls = String(cur.className || "").toLowerCase();
+      if (tag === "ms-chat-turn" || (cur.getAttribute && (cur.getAttribute("data-turn-role") || cur.getAttribute("data-message-author-role"))) ||
+          cls.indexOf("chat-turn") !== -1 || cls.indexOf("message-turn") !== -1 || cls.indexOf("turn-card") !== -1) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function findChatHeaderPlusButton() {
     var vw = window.innerWidth || 1000;
     var vh = window.innerHeight || 900;
     var geminiRect = findGeminiHeaderRect();
-    var btns = queryAllDeep(document, "button, [role='button'], [tabindex='0'], mat-icon, .material-symbols-outlined, .google-symbols");
+    var btns = queryAllDeep(document, "button, [role='button'], a[href], [tabindex='0']");
     var best = null;
     var bestScore = -999;
     var candidates = [];
-    var excludeAppBarRe = /\b(share|publish|remix|preview|settings|configura[cç][oõ]es|publicar|compartilhar|back|voltar|close|fechar|sign\s*in|account|profile|menu|more\s*options|code|fullscreen|refresh|reload|device)\b/i;
+    var excludeAppBarRe = /\b(share|publish|remix|preview|visibility|settings|configura[cç][oõ]es|publicar|compartilhar|back|voltar|close|fechar|sign\s*in|account|profile|menu|more\s*options|code|fullscreen|refresh|reload|sync|device|bug|feedback|copy|download|edit|draw|suggestions|lightbulb|thumb_up|thumb_down|details|thought|thinking|skip\s+to\s+main)\b/i;
+    var excludeClsRe = /(model-name|toggle-btn|details-toggle-button|header-trigger|edit-tool-button|github-sync-button|suggestions-trigger|close-suggestions-button|mode-selector-button|send-button)/i;
+    var newChatLabelRe = /(new\s*chat|novo\s*chat|nova\s*conversa|chat\s*history|hist[oó]rico\s+de\s+chat|chat\s*sessions|switch\s*chat|threads|conversations|start\s*(a\s*)?new\s*chat|add\s*chat|reset\s*chat|clear\s*chat|reiniciar\s*chat|limpar\s*chat)/i;
 
     for (var i = 0; i < btns.length; i++) {
       var b = btns[i];
       if (!isElementVisible(b) || isInsideOverlay(b)) continue;
-      if (isInsidePromptComposer(b)) continue;
+      if (isInsidePromptComposer(b) || isInsideChatTurnNode(b)) continue;
       var info = describeControl(b);
-      var label = (info.ariaLabel + " " + info.title + " " + info.dataTestId + " " + info.text).trim();
-      var score = 0;
+      if (excludeClsRe.test(info.cls)) continue;
+      var label = (info.ariaLabel + " " + info.title + " " + info.dataTestId + " " + info.text + " " + info.icon).trim();
+      var hasNewChatLabel = newChatLabelRe.test(label);
+      if (excludeAppBarRe.test(label) && !hasNewChatLabel) continue;
 
-      if (excludeAppBarRe.test(label) && !/(chat|thread|conversation|session|history|novo\s*chat|new\s*chat)/i.test(label)) {
-        score -= 200;
-      }
-      if (/(new\s*chat|novo\s*chat|nova\s*conversa|chat\s*history|chat\s*sessions|switch\s*chat|threads|conversations|start\s*(a\s*)?new\s*chat|add\s*chat)/i.test(label)) {
-        score += 110;
-      }
       var hasPlusGlyph = (
         info.icon === "add" || info.icon === "add_comment" || info.icon === "chat_add_on" ||
         info.icon === "edit_square" || info.icon === "maps_ugc" || info.icon === "playlist_add" ||
+        info.icon === "note_add" || info.icon === "add_circle" || info.icon === "add_circle_outline" ||
+        info.icon === "add_box" || info.icon === "history" || info.icon === "forum" ||
+        info.icon === "restart_alt" || info.icon === "delete_sweep" || info.icon === "chat_bubble" ||
         info.text === "+" || info.text === "\uFF0B" || info.text === "add"
       );
       if (!hasPlusGlyph && !info.text && b.querySelector && b.querySelector("svg") && info.rect.w > 0 && info.rect.w <= 56 && info.rect.h <= 56) {
-        if (/(add|plus|new|chat|novo)/i.test(label)) hasPlusGlyph = true;
+        if (/(add|plus|new|chat|novo|history|reset|clear)/i.test(label)) hasPlusGlyph = true;
       }
+      if (!hasPlusGlyph && !hasNewChatLabel) continue;
+
+      var score = 0;
+      if (hasNewChatLabel) score += 110;
       if (hasPlusGlyph) score += 55;
 
       if (geminiRect) {
@@ -424,18 +469,51 @@ public static partial class QuadEmbeddedBridgeScript {
     }
   }
 
+  function isInsideProseOrCode(el) {
+    var cur = el;
+    for (var d = 0; d < 8 && cur && cur.nodeType === 1; d++) {
+      var tag = String(cur.tagName || "").toLowerCase();
+      var cls = String(cur.className || "").toLowerCase();
+      if (tag === "pre" || tag === "code" || tag === "textarea" || tag === "input" || tag === "ms-code-block" ||
+          cls.indexOf("code-block") !== -1 || cls.indexOf("terminal") !== -1 || cls.indexOf("command") !== -1 ||
+          cls.indexOf("tool-call") !== -1 || cls.indexOf("tool-output") !== -1 || cls.indexOf("markdown") !== -1 ||
+          cls.indexOf("thought") !== -1 || cls.indexOf("thinking") !== -1 || cls.indexOf("action-history") !== -1) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isInsideRawCodeInput(el) {
+    var cur = el;
+    for (var d = 0; d < 6 && cur && cur.nodeType === 1; d++) {
+      var tag = String(cur.tagName || "").toLowerCase();
+      if (tag === "pre" || tag === "code" || tag === "textarea" || tag === "input") return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function collectVisibleErrors() {
     var out = [];
     var seen = {};
-    var errRe = /(permission\s+denied|canceled|cancelled|error|failed|denied|quota|limit|forbidden|unauthorized|erro|falhou|negada|cancelad)/i;
-    function scanNodes(nodes, requireLeaf) {
+    var errRe = /(permission\s+denied|permiss[aã]o\s+negada|canceled|cancelled|error|failed|denied|quota|limit|forbidden|unauthorized|erro|falhou|negada|cancelad)/i;
+    var strictErrRe = /^(?:erro?r?\s*:|permission\s+denied|permiss[aã]o\s+negada|you['\u2019]?ve\s+reached|voc[eê]\s+atingiu|the\s+task\s+was\s+canceled|a\s+tarefa\s+foi\s+cancelada|something\s+went\s+wrong|an\s+internal\s+error|failed\s+to\s+generate|rate\s+limit\s+exceeded|quota\s+exceeded|resource_exhausted)/i;
+    function scanNodes(nodes, mode) {
       for (var i = 0; i < nodes.length && out.length < 8; i++) {
         var n = nodes[i];
         if (!isElementVisible(n)) continue;
-        if (requireLeaf && n.children && n.children.length > 2) continue;
+        if (mode === "strong") {
+          if (isInsideRawCodeInput(n)) continue;
+        } else {
+          if (isInsideProseOrCode(n)) continue;
+        }
+        if (mode === "leaf" && n.children && n.children.length > 2) continue;
         var txt = redactSecrets(String(n.innerText || n.textContent || "").replace(/\s+/g, " ").trim());
-        if (txt.length < 6 || txt.length > 260) continue;
-        if (!errRe.test(txt)) continue;
+        var maxLen = mode === "leaf" ? 180 : 260;
+        if (txt.length < 6 || txt.length > maxLen) continue;
+        if (mode === "leaf" ? !strictErrRe.test(txt) : !errRe.test(txt)) continue;
         if (!seen[txt]) {
           seen[txt] = true;
           out.push(txt);
@@ -443,10 +521,51 @@ public static partial class QuadEmbeddedBridgeScript {
       }
     }
     try {
-      var sels = "[role='alert'], mat-snack-bar-container, .mat-mdc-snack-bar-container, [class*='error' i], [class*='canceled' i], [class*='banner' i]";
-      scanNodes(document.querySelectorAll(sels), false);
+      var strongSels = "[role='alert'], mat-snack-bar-container, .mat-mdc-snack-bar-container, .error-banner, [class*='error-card' i], [class*='error-message' i], [class*='error-banner' i]";
+      var secondarySels = "[class*='error' i], [class*='canceled' i], [class*='banner' i]";
+      scanNodes(document.querySelectorAll(strongSels), "strong");
+      if (out.length < 8) {
+        scanNodes(document.querySelectorAll(secondarySels), "secondary");
+      }
       if (out.length === 0) {
-        scanNodes(document.querySelectorAll("p, span, div"), true);
+        scanNodes(document.querySelectorAll("p, span, div"), "leaf");
+      }
+    } catch (_e) {}
+    return out;
+  }
+
+  function collectChatHeaderSnapshot() {
+    var out = [];
+    var seen = [];
+    try {
+      var spark = document.querySelector(".gemini-spark-icon, .header-icon");
+      var headerRoot = spark;
+      for (var up = 0; up < 3 && headerRoot && headerRoot.parentElement; up++) {
+        headerRoot = headerRoot.parentElement;
+        var cls = String(headerRoot.className || "").toLowerCase();
+        if (cls.indexOf("header") !== -1) break;
+      }
+      if (headerRoot && typeof headerRoot.querySelectorAll === "function") {
+        var kids = headerRoot.querySelectorAll("button, a, [role='button'], [tabindex], svg, span, mat-icon");
+        for (var i = 0; i < kids.length && out.length < 10; i++) {
+          var el = kids[i];
+          if (seen.indexOf(el) !== -1) continue;
+          seen.push(el);
+          var info = describeControl(el);
+          if (!info.text && !info.ariaLabel && !info.title && !info.icon && info.tag !== "svg" && info.tag !== "button") continue;
+          out.push(info);
+        }
+      }
+      var hiddenBtns = document.querySelectorAll("button, [role='button'], a[href]");
+      var chatHintRe = /(new\s*chat|novo\s*chat|history|hist[oó]rico|thread|session|reset|clear|add_comment|chat_add|edit_square|maps_ugc)/i;
+      for (var j = 0; j < hiddenBtns.length && out.length < 14; j++) {
+        var hb = hiddenBtns[j];
+        if (seen.indexOf(hb) !== -1 || isElementVisible(hb)) continue;
+        var hi = describeControl(hb);
+        var hLbl = (hi.ariaLabel + " " + hi.title + " " + hi.dataTestId + " " + hi.text + " " + hi.icon).trim();
+        if (!chatHintRe.test(hLbl)) continue;
+        seen.push(hb);
+        out.push(hi);
       }
     } catch (_e) {}
     return out;
@@ -528,6 +647,9 @@ public static partial class QuadEmbeddedBridgeScript {
       recentHttpErrors: (state.httpErrors || []).slice(-6),
       viewport: { innerWidth: window.innerWidth || 0, innerHeight: window.innerHeight || 0 }
     };
+    if (mode === "all_buttons" || !plusFound.el) {
+      result.chatHeaderSnapshot = collectChatHeaderSnapshot();
+    }
     if (mode === "all_buttons") {
       result.allButtons = controls.allButtons;
       result.topLeftControls = collectTopLeftControls();
@@ -612,6 +734,7 @@ public static partial class QuadEmbeddedBridgeScript {
           status: "plus_button_not_found",
           isBusy: false,
           headerButtons: controls.headerButtons.slice(0, 12),
+          chatHeaderSnapshot: collectChatHeaderSnapshot(),
           urlPath: sanitizeUrlPath(href),
           convId: extractConvIdFromUrl(href)
         });
@@ -621,7 +744,7 @@ public static partial class QuadEmbeddedBridgeScript {
       var beforeTurns = countDomTurns();
       var beforeUrl = href;
       try {
-        plusFound.el.click();
+        triggerAngularClick(plusFound.el);
       } catch (e) {
         emitDone({
           ok: false,
@@ -681,7 +804,7 @@ public static partial class QuadEmbeddedBridgeScript {
             return;
           }
           try {
-            target.el.click();
+            triggerAngularClick(target.el);
           } catch (e2) {
             sendEscapeKey();
             emitDone({

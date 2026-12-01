@@ -14,6 +14,7 @@ public sealed class QuadTileInfo {
     public bool QuotaExhausted { get; init; }
     public int SyncedTurns { get; init; }
     public int SyncedThoughts { get; init; }
+    public int SyncUpdates { get; init; }
     public string LastSyncUtc { get; init; } = "";
 }
 
@@ -25,6 +26,7 @@ public sealed class QuadBridgeSnapshot {
     public string LocalStatus { get; init; } = "idle";
     public int TotalSyncedTurns { get; init; }
     public int TotalSyncedThoughts { get; init; }
+    public int TotalSyncUpdates { get; init; }
     public int ConnectedTiles { get; init; }
     public int ZoomPercent { get; init; }
     public bool UseDesktopUa { get; init; }
@@ -60,7 +62,26 @@ public interface IQuadActivityHost {
 /// for <see cref="OmniAgentForegroundService"/>.
 /// </summary>
 public sealed class QuadAiStudioBridgeService : IDisposable {
-    const string SourceTag = "omniagent-quad/2.3.32";
+    static readonly string SourceTag = $"omniagent-quad/{ResolveRuntimeVersion()}";
+
+    static string ResolveRuntimeVersion() {
+        try {
+            Android.Content.Context ctx = Android.App.Application.Context;
+            if (ctx?.PackageManager != null && !string.IsNullOrEmpty(ctx.PackageName)) {
+                Android.Content.PM.PackageInfo? info = OperatingSystem.IsAndroidVersionAtLeast(33)
+                    ? ctx.PackageManager.GetPackageInfo(ctx.PackageName, Android.Content.PM.PackageManager.PackageInfoFlags.Of(0L))
+#pragma warning disable CA1422
+                    : ctx.PackageManager.GetPackageInfo(ctx.PackageName, 0);
+#pragma warning restore CA1422
+                if (!string.IsNullOrWhiteSpace(info?.VersionName)) {
+                    return info.VersionName;
+                }
+            }
+        } catch {
+            // Fallback to compile-time version
+        }
+        return "2.3.34";
+    }
 
     static readonly object activeLock = new();
     static QuadAiStudioBridgeService activeInstance;
@@ -85,6 +106,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
     string lastSyncUtc = "";
     int totalSyncedTurns;
     int totalSyncedThoughts;
+    int totalSyncUpdates;
     long lastHandledPokeTs;
     bool disposed;
 
@@ -97,6 +119,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         public bool QuotaExhausted;
         public int SyncedTurns;
         public int SyncedThoughts;
+        public int SyncUpdates;
         public string LastSyncUtc = "";
     }
 
@@ -134,6 +157,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             QuotaExhausted = s.QuotaExhausted,
             SyncedTurns = s.SyncedTurns,
             SyncedThoughts = s.SyncedThoughts,
+            SyncUpdates = s.SyncUpdates,
             LastSyncUtc = s.LastSyncUtc,
         };
     }
@@ -153,6 +177,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             LocalStatus = localStatus,
             TotalSyncedTurns = totalSyncedTurns,
             TotalSyncedThoughts = totalSyncedThoughts,
+            TotalSyncUpdates = totalSyncUpdates,
             ConnectedTiles = connected,
             ZoomPercent = host.CurrentZoomPercent,
             UseDesktopUa = host.CurrentUseDesktopUa,
@@ -300,6 +325,9 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         }
 
         SlotTelemetry slot = slotState[slotIndex];
+        if (!string.IsNullOrEmpty(slot.ConvId) && !string.Equals(slot.ConvId, convId, StringComparison.Ordinal)) {
+            slot.QuotaExhausted = false;
+        }
         slot.ConvId = convId;
         slot.Title = title;
         slot.UrlPath = urlPath;
@@ -314,8 +342,10 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
 
         List<object> cloudEvents = [];
         List<object> localEvents = [];
-        List<(string CacheKey, string Hash, int ThinkingLen, int TextLen)> pendingMarks = [];
-        int thoughtDelta = 0;
+        List<(string CacheKey, string Hash, int ThinkingLen, int TextLen, bool IsNewTurn, bool IsNewThought)> pendingMarks = [];
+        int newTurnsCount = 0;
+        int newThoughtsCount = 0;
+        bool anyCleanModelProgress = false;
 
         foreach (JsonElement turn in turnsEl.EnumerateArray()) {
             string eventId = GetStr(turn, "eventId");
@@ -399,9 +429,17 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                 envelope = env,
                 payload,
             });
-            pendingMarks.Add((cacheKey, contentHash, effectiveThinking.Length, cleanText.Length));
-            if (!string.IsNullOrEmpty(effectiveThinking)) {
-                thoughtDelta++;
+            bool isNewTurn = !sentHashes.ContainsKey(cacheKey);
+            bool isNewThought = !string.IsNullOrEmpty(effectiveThinking) && prevSentThinkingLen == 0;
+            if (!quotaInt && string.Equals(role, "model", StringComparison.OrdinalIgnoreCase) && cleanText.Length > prevSentTextLen) {
+                anyCleanModelProgress = true;
+            }
+            pendingMarks.Add((cacheKey, contentHash, effectiveThinking.Length, cleanText.Length, isNewTurn, isNewThought));
+            if (isNewTurn) {
+                newTurnsCount++;
+            }
+            if (isNewThought) {
+                newThoughtsCount++;
             }
         }
 
@@ -462,7 +500,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         }
 
         if (anyOk) {
-            foreach ((string cacheKey, string hash, int tLen, int xLen) in pendingMarks) {
+            foreach ((string cacheKey, string hash, int tLen, int xLen, bool _, bool _) in pendingMarks) {
                 sentHashes[cacheKey] = hash;
                 if (!sentThinkingLens.TryGetValue(cacheKey, out int curLen) || tLen > curLen) {
                     sentThinkingLens[cacheKey] = tLen;
@@ -471,10 +509,19 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                     sentTextLens[cacheKey] = xLen;
                 }
             }
-            Interlocked.Add(ref totalSyncedTurns, pendingMarks.Count);
-            Interlocked.Add(ref totalSyncedThoughts, thoughtDelta);
-            slot.SyncedTurns += pendingMarks.Count;
-            slot.SyncedThoughts += thoughtDelta;
+            if (newTurnsCount > 0) {
+                Interlocked.Add(ref totalSyncedTurns, newTurnsCount);
+                slot.SyncedTurns += newTurnsCount;
+            }
+            if (newThoughtsCount > 0) {
+                Interlocked.Add(ref totalSyncedThoughts, newThoughtsCount);
+                slot.SyncedThoughts += newThoughtsCount;
+            }
+            Interlocked.Add(ref totalSyncUpdates, pendingMarks.Count);
+            slot.SyncUpdates += pendingMarks.Count;
+            if (anyCleanModelProgress && slot.QuotaExhausted) {
+                slot.QuotaExhausted = false;
+            }
             string nowUtc = DateTime.UtcNow.ToString("O");
             slot.LastSyncUtc = nowUtc;
             lastSyncUtc = nowUtc;
