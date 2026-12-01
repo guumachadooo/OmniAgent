@@ -115,6 +115,36 @@ public sealed class OmniSettingsStore {
         set => prefs.Edit().PutString("last_design_sync_utc", value ?? "").Apply();
     }
 
+    /// <summary>Synchronized zoom percentage (15..100%) applied across all 4 Quad AI Studio WebViews.</summary>
+    public int QuadZoomPercent {
+        get => Math.Clamp(prefs.GetInt("quad_zoom_percent", 20), 15, 100);
+        set => prefs.Edit().PutInt("quad_zoom_percent", Math.Clamp(value, 15, 100)).Apply();
+    }
+
+    /// <summary>True to request desktop layout UA across all 4 Quad AI Studio WebViews.</summary>
+    public bool QuadUseDesktopUa {
+        get => prefs.GetBoolean("quad_use_desktop_ua", true);
+        set => prefs.Edit().PutBoolean("quad_use_desktop_ua", value).Apply();
+    }
+
+    /// <summary>True to run OmniAgent's unified zero-token chat/Thinking mirror directly to Cloudflare DO + local Termux.</summary>
+    public bool QuadMirrorEnabled {
+        get => prefs.GetBoolean("quad_mirror_enabled", true);
+        set => prefs.Edit().PutBoolean("quad_mirror_enabled", value).Apply();
+    }
+
+    /// <summary>True to automatically send "." to the next tile when a tile detects AI Studio quota exhaustion.</summary>
+    public bool QuadAutoFailoverEnabled {
+        get => prefs.GetBoolean("quad_auto_failover_enabled", true);
+        set => prefs.Edit().PutBoolean("quad_auto_failover_enabled", value).Apply();
+    }
+
+    /// <summary>True to keep screen awake while Quad 2x2 AI Studio is in foreground.</summary>
+    public bool QuadKeepScreenOn {
+        get => prefs.GetBoolean("quad_keep_screen_on", true);
+        set => prefs.Edit().PutBoolean("quad_keep_screen_on", value).Apply();
+    }
+
     public bool HasPairSecret => !string.IsNullOrEmpty(LoadPairSecretHex());
     public bool HasGitHubPat => !string.IsNullOrEmpty(LoadGitHubPat());
     public bool HasCloudflareToken => !string.IsNullOrEmpty(LoadCloudflareToken());

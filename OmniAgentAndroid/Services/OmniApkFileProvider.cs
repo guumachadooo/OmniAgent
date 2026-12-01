@@ -8,8 +8,8 @@ using Path = System.IO.Path;
 namespace OmniAgentAndroid.Services;
 
 /// <summary>
-/// Platform ContentProvider serving downloaded APKs and exported local files safely via <c>content://</c> URIs
-/// under <c>hu.sbence.cavern.omniagent.fileprovider</c>.
+/// Platform ContentProvider serving downloaded APKs, exported local files, and WebView camera captures safely via
+/// <c>content://</c> URIs under <c>hu.sbence.cavern.omniagent.fileprovider</c>.
 /// </summary>
 [ContentProvider(["hu.sbence.cavern.omniagent.fileprovider"], Exported = false, GrantUriPermissions = true)]
 public sealed class OmniApkFileProvider : ContentProvider {
@@ -27,11 +27,20 @@ public sealed class OmniApkFileProvider : ContentProvider {
         return dir;
     }
 
+    public static string GetCaptureDirectory(Context context) {
+        string dir = Path.Combine(context.CacheDir.AbsolutePath, "captures");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
     public static Android.Net.Uri GetApkUri(Context context, string fileName) =>
         BuildBucketUri(context, "apks", fileName);
 
     public static Android.Net.Uri GetShareUri(Context context, string fileName) =>
         BuildBucketUri(context, "shares", fileName);
+
+    public static Android.Net.Uri GetCaptureUri(Context context, string fileName) =>
+        BuildBucketUri(context, "captures", fileName);
 
     static Android.Net.Uri BuildBucketUri(Context context, string bucket, string fileName) {
         string safe = Path.GetFileName(fileName);
@@ -47,15 +56,39 @@ public sealed class OmniApkFileProvider : ContentProvider {
     public override bool OnCreate() => true;
 
     public override string GetType(Android.Net.Uri uri) {
-        if (uri?.PathSegments != null && uri.PathSegments.Count == 2 && uri.PathSegments[0] == "shares") {
-            return "text/plain";
+        if (uri?.PathSegments != null && uri.PathSegments.Count == 2) {
+            string bucket = uri.PathSegments[0] ?? "";
+            string name = uri.PathSegments[1] ?? "";
+            if (bucket == "shares") {
+                return "text/plain";
+            }
+            if (bucket == "captures") {
+                if (name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) {
+                    return "video/mp4";
+                }
+                if (name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) {
+                    return "image/png";
+                }
+                return "image/jpeg";
+            }
         }
         return "application/vnd.android.package-archive";
     }
 
     public override ParcelFileDescriptor OpenFile(Android.Net.Uri uri, string mode) {
         string full = ResolveSafePath(Context, uri);
-        if (string.IsNullOrEmpty(full) || !File.Exists(full)) {
+        if (string.IsNullOrEmpty(full)) {
+            throw new Java.IO.FileNotFoundException($"Invalid URI: {uri}");
+        }
+        bool isCaptureBucket = uri?.PathSegments != null && uri.PathSegments.Count == 2 && uri.PathSegments[0] == "captures";
+        bool wantsWrite = !string.IsNullOrEmpty(mode) && mode.Contains('w', StringComparison.OrdinalIgnoreCase);
+        if (wantsWrite && isCaptureBucket) {
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            return ParcelFileDescriptor.Open(
+                new Java.IO.File(full),
+                ParcelFileMode.ReadWrite | ParcelFileMode.Create | ParcelFileMode.Truncate);
+        }
+        if (!File.Exists(full)) {
             throw new Java.IO.FileNotFoundException($"File not found: {uri}");
         }
         return ParcelFileDescriptor.Open(new Java.IO.File(full), ParcelFileMode.ReadOnly);
@@ -90,13 +123,14 @@ public sealed class OmniApkFileProvider : ContentProvider {
         string baseDir = bucket switch {
             "apks" => GetApkDirectory(context),
             "shares" => GetShareDirectory(context),
+            "captures" => GetCaptureDirectory(context),
             _ => null,
         };
         if (string.IsNullOrEmpty(baseDir)) {
             return null;
         }
         string name = uri.PathSegments[1] ?? "";
-        if (string.IsNullOrEmpty(name) || name.Contains('/') || name.Contains('\\') || name.Contains("..")) {
+        if (string.IsNullOrEmpty(name) || name.Contains('/') || name.Contains('\') || name.Contains("..")) {
             return null;
         }
         return Path.Combine(baseDir, name);

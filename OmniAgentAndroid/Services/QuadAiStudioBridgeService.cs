@@ -1,0 +1,648 @@
+using System.Collections.Concurrent;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+namespace OmniAgentAndroid.Services;
+
+public sealed class QuadTileInfo {
+    public int Index { get; init; }
+    public string Url { get; init; } = "";
+    public string ConvId { get; init; } = "";
+    public string Title { get; init; } = "";
+    public bool Connected { get; init; }
+    public bool QuotaExhausted { get; init; }
+    public int SyncedTurns { get; init; }
+    public int SyncedThoughts { get; init; }
+    public string LastSyncUtc { get; init; } = "";
+}
+
+public sealed class QuadBridgeSnapshot {
+    public bool MirrorEnabled { get; init; }
+    public bool AutoFailoverEnabled { get; init; }
+    public bool HasPairSecret { get; init; }
+    public string CloudStatus { get; init; } = "idle";
+    public string LocalStatus { get; init; } = "idle";
+    public int TotalSyncedTurns { get; init; }
+    public int TotalSyncedThoughts { get; init; }
+    public int ConnectedTiles { get; init; }
+    public int ZoomPercent { get; init; }
+    public string LastError { get; init; } = "";
+    public string LastSyncUtc { get; init; } = "";
+}
+
+public interface IQuadActivityHost {
+    void OnBridgeSnapshotChanged(QuadBridgeSnapshot snapshot);
+    void DispatchPromptToTile(int slotIndex, string promptText, string reason);
+    void DispatchOpenUrlOnTile(int slotIndex, string url);
+    void DispatchSetZoomPercent(int zoomPercent);
+    void DispatchReloadTile(int slotIndex);
+    void DispatchRequestXrayAll();
+    void DispatchForceSyncAll();
+    QuadTileInfo[] GetTileInfosSnapshot();
+    int CurrentZoomPercent { get; }
+}
+
+/// <summary>
+/// Single unified native C# coordinator &amp; Cloudflare communicator shared by all 4 WebViews
+/// in <see cref="QuadAiStudioActivity"/>.
+/// Receives redacted DOM/stream events over Android <c>WebMessagePort</c> (zero secrets in JS),
+/// encrypts using <see cref="OmniCrypto"/> (v4 E2E), dual-writes directly to Cloudflare DO
+/// (<c>/v1/transcript/{append,xray}</c>) and optional local Termux (<c>127.0.0.1:47921</c>),
+/// handles automatic quota failover ("." to next tile), and exposes remote agent control hooks
+/// for <see cref="OmniAgentForegroundService"/>.
+/// </summary>
+public sealed class QuadAiStudioBridgeService : IDisposable {
+    const string SourceTag = "omniagent-quad/2.3.0";
+
+    static readonly object activeLock = new();
+    static QuadAiStudioBridgeService activeInstance;
+
+    static readonly HttpClient cloudHttp = new() { Timeout = TimeSpan.FromSeconds(16) };
+    static readonly HttpClient localHttp = new() { Timeout = TimeSpan.FromSeconds(3) };
+
+    readonly OmniSettingsStore store;
+    readonly IQuadActivityHost host;
+    readonly CancellationTokenSource cts = new();
+    readonly ConcurrentDictionary<string, string> sentHashes = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, int> sentThinkingLens = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, string> thoughtVault = new(StringComparer.Ordinal);
+    readonly SlotTelemetry[] slotState = [new(0), new(1), new(2), new(3)];
+
+    string cloudStatus = "idle";
+    string localStatus = "idle";
+    string lastError = "";
+    string lastSyncUtc = "";
+    int totalSyncedTurns;
+    int totalSyncedThoughts;
+    long lastHandledPokeTs;
+    bool disposed;
+
+    sealed class SlotTelemetry(int index) {
+        public int Index { get; } = index;
+        public string ConvId = "";
+        public string Title = "";
+        public string UrlPath = "";
+        public bool Connected;
+        public bool QuotaExhausted;
+        public int SyncedTurns;
+        public int SyncedThoughts;
+        public string LastSyncUtc = "";
+    }
+
+    public QuadAiStudioBridgeService(OmniSettingsStore store, IQuadActivityHost host) {
+        this.store = store;
+        this.host = host;
+        lock (activeLock) {
+            activeInstance = this;
+        }
+        _ = Task.Run(() => RunMeshSignalLoopAsync(cts.Token));
+        NotifyHostSnapshot();
+    }
+
+    public void MarkTileDisconnected(int slotIndex) {
+        if (slotIndex < 0 || slotIndex >= slotState.Length) {
+            return;
+        }
+        slotState[slotIndex].Connected = false;
+        NotifyHostSnapshot();
+    }
+
+    public void NotifySettingsChanged() => NotifyHostSnapshot();
+
+    public QuadTileInfo BuildTileInfo(int slotIndex, string currentUrl) {
+        if (slotIndex < 0 || slotIndex >= slotState.Length) {
+            return new QuadTileInfo { Index = slotIndex, Url = currentUrl ?? "" };
+        }
+        SlotTelemetry s = slotState[slotIndex];
+        return new QuadTileInfo {
+            Index = slotIndex,
+            Url = currentUrl ?? "",
+            ConvId = s.ConvId,
+            Title = s.Title,
+            Connected = s.Connected,
+            QuotaExhausted = s.QuotaExhausted,
+            SyncedTurns = s.SyncedTurns,
+            SyncedThoughts = s.SyncedThoughts,
+            LastSyncUtc = s.LastSyncUtc,
+        };
+    }
+
+    public QuadBridgeSnapshot GetSnapshot() {
+        int connected = 0;
+        for (int i = 0; i < slotState.Length; i++) {
+            if (slotState[i].Connected) {
+                connected++;
+            }
+        }
+        return new QuadBridgeSnapshot {
+            MirrorEnabled = store.QuadMirrorEnabled,
+            AutoFailoverEnabled = store.QuadAutoFailoverEnabled,
+            HasPairSecret = store.HasPairSecret,
+            CloudStatus = cloudStatus,
+            LocalStatus = localStatus,
+            TotalSyncedTurns = totalSyncedTurns,
+            TotalSyncedThoughts = totalSyncedThoughts,
+            ConnectedTiles = connected,
+            ZoomPercent = host.CurrentZoomPercent,
+            LastError = lastError,
+            LastSyncUtc = lastSyncUtc,
+        };
+    }
+
+    public void HandleJsMessage(int slotIndex, string rawJson) {
+        if (disposed || slotIndex < 0 || slotIndex >= slotState.Length || string.IsNullOrWhiteSpace(rawJson)) {
+            return;
+        }
+        _ = Task.Run(() => ProcessJsMessageAsync(slotIndex, rawJson, cts.Token));
+    }
+
+    async Task ProcessJsMessageAsync(int slotIndex, string rawJson, CancellationToken ct) {
+        try {
+            using JsonDocument doc = JsonDocument.Parse(rawJson);
+            JsonElement root = doc.RootElement;
+            string msgType = GetStr(root, "type");
+            SlotTelemetry slot = slotState[slotIndex];
+            slot.Connected = true;
+
+            if (msgType == "hello") {
+                slot.ConvId = GetStr(root, "convId");
+                slot.UrlPath = GetStr(root, "urlPath");
+                NotifyHostSnapshot();
+                return;
+            }
+
+            if (msgType == "quota_exhausted") {
+                string convId = GetStr(root, "convId");
+                slot.ConvId = convId;
+                slot.QuotaExhausted = true;
+                OmniSettingsStore.AppendActivity("QUAD", $"Tile T{slotIndex + 1} hit AI Studio quota ({convId}).");
+                NotifyHostSnapshot();
+                if (store.QuadAutoFailoverEnabled) {
+                    int nextSlot = (slotIndex + 1) % 4;
+                    OmniSettingsStore.AppendActivity("QUAD", $"Auto-failover: sending \".\" to Tile T{nextSlot + 1}.");
+                    host.DispatchPromptToTile(nextSlot, ".", "QUOTA_FAILOVER");
+                }
+                return;
+            }
+
+            if (!store.QuadMirrorEnabled) {
+                return;
+            }
+
+            if (msgType == "xray_report") {
+                if (root.TryGetProperty("report", out JsonElement reportEl)) {
+                    await UploadXrayAsync(reportEl.Clone(), ct).ConfigureAwait(false);
+                }
+                return;
+            }
+
+            if (msgType == "sync_turns") {
+                await UploadTurnsAsync(slotIndex, root, ct).ConfigureAwait(false);
+            }
+        } catch (Exception ex) {
+            lastError = ex.Message;
+            OmniLogger.Warn("QUAD_BRIDGE", $"Bridge message error (T{slotIndex + 1}): {ex.Message}");
+            NotifyHostSnapshot();
+        }
+    }
+
+    async Task UploadXrayAsync(JsonElement reportEl, CancellationToken ct) {
+        string pairHex = store.LoadPairSecretHex();
+        string relayUrl = (store.RelayUrl ?? "").Trim().TrimEnd('/');
+        if (string.IsNullOrEmpty(pairHex)) {
+            cloudStatus = "no_key";
+            NotifyHostSnapshot();
+            return;
+        }
+        object envelope = OmniCrypto.EncryptEnvelope(pairHex, "transcript:xray", reportEl);
+        string devHash = OmniCrypto.ComputeDeviceHash(pairHex);
+        string agentKey = OmniCrypto.ComputeAgentKey(pairHex);
+        string localKey = OmniCrypto.ComputeLocalFsKey(pairHex);
+
+        Task<bool> cloudTask = !string.IsNullOrEmpty(relayUrl)
+            ? PostJsonAsync(
+                cloudHttp,
+                $"{relayUrl}/v1/transcript/xray",
+                new Dictionary<string, string> { ["X-Device-Hash"] = devHash, ["X-Agent-Key"] = agentKey },
+                new { source = SourceTag, schemaVersion = 2, envelope },
+                ct)
+            : Task.FromResult(false);
+
+        Task<bool> localTask = PostJsonAsync(
+            localHttp,
+            $"http://127.0.0.1:{store.LocalFsPort}/local/transcript/xray",
+            new Dictionary<string, string> { ["X-Omni-Local-Key"] = localKey },
+            new { source = SourceTag, schemaVersion = 2, report = reportEl, envelope },
+            ct);
+
+        bool[] res = await Task.WhenAll(cloudTask, localTask).ConfigureAwait(false);
+        cloudStatus = res[0] ? "ok" : (string.IsNullOrEmpty(relayUrl) ? "idle" : "error");
+        localStatus = res[1] ? "ok" : "offline";
+        if (res[0] || res[1]) {
+            lastError = "";
+            lastSyncUtc = DateTime.UtcNow.ToString("O");
+        }
+        NotifyHostSnapshot();
+    }
+
+    async Task UploadTurnsAsync(int slotIndex, JsonElement root, CancellationToken ct) {
+        string pairHex = store.LoadPairSecretHex();
+        string relayUrl = (store.RelayUrl ?? "").Trim().TrimEnd('/');
+        if (string.IsNullOrEmpty(pairHex)) {
+            cloudStatus = "no_key";
+            NotifyHostSnapshot();
+            return;
+        }
+
+        string convId = GetStr(root, "convId");
+        if (string.IsNullOrWhiteSpace(convId)) {
+            return;
+        }
+        string title = ScrubActivePairSecret(GetStr(root, "title"), pairHex);
+        string urlPath = GetStr(root, "urlPath");
+        string accountSlot = GetStr(root, "accountSlot");
+        if (string.IsNullOrWhiteSpace(accountSlot)) {
+            accountSlot = $"u{slotIndex}";
+        }
+
+        SlotTelemetry slot = slotState[slotIndex];
+        slot.ConvId = convId;
+        slot.Title = title;
+        slot.UrlPath = urlPath;
+
+        if (!root.TryGetProperty("turns", out JsonElement turnsEl) || turnsEl.ValueKind != JsonValueKind.Array) {
+            return;
+        }
+
+        object timelineObj = root.TryGetProperty("timeline", out JsonElement tlEl) && tlEl.ValueKind == JsonValueKind.Array
+            ? tlEl.Clone()
+            : Array.Empty<object>();
+
+        List<object> cloudEvents = [];
+        List<object> localEvents = [];
+        List<(string CacheKey, string Hash, int ThinkingLen)> pendingMarks = [];
+        int thoughtDelta = 0;
+
+        foreach (JsonElement turn in turnsEl.EnumerateArray()) {
+            string eventId = GetStr(turn, "eventId");
+            if (string.IsNullOrWhiteSpace(eventId)) {
+                continue;
+            }
+            string role = GetStr(turn, "role");
+            string kind = GetStr(turn, "kind");
+            string source = GetStr(turn, "source");
+            int idx = turn.TryGetProperty("index", out JsonElement idxEl) && idxEl.TryGetInt32(out int iv) ? iv : 0;
+            bool quotaInt = turn.TryGetProperty("quotaInterrupted", out JsonElement qEl) && qEl.ValueKind == JsonValueKind.True;
+            string cleanText = ScrubActivePairSecret(GetStr(turn, "text"), pairHex);
+            string incomingThinking = ScrubActivePairSecret(GetStr(turn, "thinking"), pairHex);
+
+            string cacheKey = $"{convId}:{eventId}";
+            string prevVault = thoughtVault.TryGetValue(cacheKey, out string existingT) ? existingT : "";
+            string effectiveThinking = incomingThinking.Length >= prevVault.Length ? incomingThinking : prevVault;
+            if (!string.IsNullOrEmpty(effectiveThinking)) {
+                thoughtVault[cacheKey] = effectiveThinking;
+            }
+
+            int prevSentThinkingLen = sentThinkingLens.TryGetValue(cacheKey, out int ptl) ? ptl : 0;
+            if (prevSentThinkingLen > 0 && effectiveThinking.Length < prevSentThinkingLen && !quotaInt) {
+                continue;
+            }
+
+            List<string> tools = [];
+            if (turn.TryGetProperty("tools", out JsonElement toolsEl) && toolsEl.ValueKind == JsonValueKind.Array) {
+                foreach (JsonElement te in toolsEl.EnumerateArray()) {
+                    string ts = te.GetString() ?? "";
+                    if (!string.IsNullOrWhiteSpace(ts)) {
+                        tools.Add(ScrubActivePairSecret(ts, pairHex));
+                    }
+                }
+            }
+
+            string contentHash = OmniCrypto.Sha256Hex(
+                $"{role}|{kind}|{cleanText}|{effectiveThinking}|{(quotaInt ? 1 : 0)}|{string.Join(",", tools)}");
+            if (sentHashes.TryGetValue(cacheKey, out string prevHash) && prevHash == contentHash) {
+                continue;
+            }
+
+            long tsMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            object payload = new {
+                v = 2,
+                convId,
+                eventId,
+                index = idx,
+                role,
+                kind,
+                source,
+                text = cleanText,
+                thinking = effectiveThinking,
+                tools,
+                quotaInterrupted = quotaInt,
+                timeline = timelineObj,
+                accountSlot,
+                tsMs,
+            };
+            object env = OmniCrypto.EncryptEnvelope(pairHex, $"tr:{convId}:{eventId}", payload);
+
+            cloudEvents.Add(new {
+                eventId,
+                kind,
+                contentHash,
+                tsMs,
+                thinkingChars = effectiveThinking.Length,
+                textChars = cleanText.Length,
+                replace = true,
+                envelope = env,
+            });
+            localEvents.Add(new {
+                eventId,
+                kind,
+                contentHash,
+                tsMs,
+                thinkingChars = effectiveThinking.Length,
+                textChars = cleanText.Length,
+                replace = true,
+                envelope = env,
+                payload,
+            });
+            pendingMarks.Add((cacheKey, contentHash, effectiveThinking.Length));
+            if (!string.IsNullOrEmpty(effectiveThinking)) {
+                thoughtDelta++;
+            }
+        }
+
+        if (cloudEvents.Count == 0) {
+            return;
+        }
+
+        object metaPayload = new {
+            title = string.IsNullOrWhiteSpace(title) ? "AI Studio Chat" : title,
+            urlPath,
+            capturedBy = SourceTag,
+            accountSlot,
+            updatedAtUtc = DateTime.UtcNow.ToString("O"),
+        };
+        object metaEnvelope = OmniCrypto.EncryptEnvelope(pairHex, $"tr:{convId}:meta", metaPayload);
+
+        string devHash = OmniCrypto.ComputeDeviceHash(pairHex);
+        string agentKey = OmniCrypto.ComputeAgentKey(pairHex);
+        string localKey = OmniCrypto.ComputeLocalFsKey(pairHex);
+
+        bool anyOk = false;
+        for (int i = 0; i < cloudEvents.Count; i += 25) {
+            List<object> cloudBatch = cloudEvents.GetRange(i, Math.Min(25, cloudEvents.Count - i));
+            List<object> localBatch = localEvents.GetRange(i, Math.Min(25, localEvents.Count - i));
+
+            Task<bool> cloudTask = !string.IsNullOrEmpty(relayUrl)
+                ? PostJsonAsync(
+                    cloudHttp,
+                    $"{relayUrl}/v1/transcript/append",
+                    new Dictionary<string, string> { ["X-Device-Hash"] = devHash, ["X-Agent-Key"] = agentKey },
+                    new {
+                        convId,
+                        metaEnvelope = i == 0 ? metaEnvelope : null,
+                        events = cloudBatch,
+                    },
+                    ct)
+                : Task.FromResult(false);
+
+            Task<bool> localTask = PostJsonAsync(
+                localHttp,
+                $"http://127.0.0.1:{store.LocalFsPort}/local/transcript/append",
+                new Dictionary<string, string> { ["X-Omni-Local-Key"] = localKey },
+                new {
+                    convId,
+                    meta = i == 0 ? metaPayload : null,
+                    metaEnvelope = i == 0 ? metaEnvelope : null,
+                    timeline = i == 0 ? timelineObj : null,
+                    events = localBatch,
+                },
+                ct);
+
+            bool[] res = await Task.WhenAll(cloudTask, localTask).ConfigureAwait(false);
+            cloudStatus = res[0] ? "ok" : (string.IsNullOrEmpty(relayUrl) ? "idle" : "error");
+            localStatus = res[1] ? "ok" : "offline";
+            if (res[0] || res[1]) {
+                anyOk = true;
+            }
+        }
+
+        if (anyOk) {
+            foreach ((string cacheKey, string hash, int tLen) in pendingMarks) {
+                sentHashes[cacheKey] = hash;
+                if (!sentThinkingLens.TryGetValue(cacheKey, out int curLen) || tLen > curLen) {
+                    sentThinkingLens[cacheKey] = tLen;
+                }
+            }
+            Interlocked.Add(ref totalSyncedTurns, pendingMarks.Count);
+            Interlocked.Add(ref totalSyncedThoughts, thoughtDelta);
+            slot.SyncedTurns += pendingMarks.Count;
+            slot.SyncedThoughts += thoughtDelta;
+            string nowUtc = DateTime.UtcNow.ToString("O");
+            slot.LastSyncUtc = nowUtc;
+            lastSyncUtc = nowUtc;
+            lastError = "";
+        } else {
+            lastError = "Cloud & local transcript upload failed.";
+        }
+        NotifyHostSnapshot();
+    }
+
+    async Task RunMeshSignalLoopAsync(CancellationToken ct) {
+        // Single unified poller for all 4 tiles (checks local Termux mesh poke queue when Termux is online).
+        while (!ct.IsCancellationRequested) {
+            try {
+                await Task.Delay(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                if (!store.QuadMirrorEnabled) {
+                    continue;
+                }
+                string pairHex = store.LoadPairSecretHex();
+                if (string.IsNullOrEmpty(pairHex)) {
+                    continue;
+                }
+                string localKey = OmniCrypto.ComputeLocalFsKey(pairHex);
+                string url = $"http://127.0.0.1:{store.LocalFsPort}/local/mesh/signals?slot=all&afterTs={lastHandledPokeTs}";
+                using HttpRequestMessage req = new(HttpMethod.Get, url);
+                req.Headers.Add("X-Omni-Local-Key", localKey);
+                using HttpResponseMessage resp = await localHttp.SendAsync(req, ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) {
+                    continue;
+                }
+                localStatus = "ok";
+                string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                using JsonDocument doc = JsonDocument.Parse(raw);
+                if (!doc.RootElement.TryGetProperty("signals", out JsonElement sigs) || sigs.ValueKind != JsonValueKind.Array) {
+                    continue;
+                }
+                foreach (JsonElement sig in sigs.EnumerateArray()) {
+                    long tsMs = sig.TryGetProperty("tsMs", out JsonElement tsEl) && tsEl.TryGetInt64(out long v) ? v : 0;
+                    if (tsMs <= lastHandledPokeTs) {
+                        continue;
+                    }
+                    lastHandledPokeTs = tsMs;
+                    string target = GetStr(sig, "targetSlot");
+                    string prompt = GetStr(sig, "prompt");
+                    if (string.IsNullOrEmpty(prompt)) {
+                        prompt = ".";
+                    }
+                    string reason = GetStr(sig, "reason");
+                    if (target == "all" || target == "*") {
+                        for (int i = 0; i < 4; i++) {
+                            host.DispatchPromptToTile(i, prompt, reason);
+                        }
+                    } else if (target.Length == 2 && (target[0] == 'u' || target[0] == 'U') && int.TryParse(target[1..], out int slotIdx) && slotIdx is >= 0 and < 4) {
+                        host.DispatchPromptToTile(slotIdx, prompt, reason);
+                    }
+                }
+            } catch (OperationCanceledException) {
+                break;
+            } catch {
+                // Termux asleep or offline — Cloudflare direct path remains unaffected
+            }
+        }
+    }
+
+    /// <summary>
+    /// Remote native control hook called by <see cref="OmniAgentForegroundService"/> when an agent
+    /// sends <c>quad_*</c> commands through Cloudflare Relay.
+    /// </summary>
+    public static Task<object> ExecuteRemoteCommandAsync(string cmd, JsonElement payload) {
+        QuadAiStudioBridgeService inst;
+        lock (activeLock) {
+            inst = activeInstance;
+        }
+        if (inst == null || inst.disposed) {
+            return Task.FromResult<object>(new {
+                ok = false,
+                cmd,
+                quadOpen = false,
+                error = "Quad 2x2 AI Studio activity is not currently open in foreground.",
+            });
+        }
+
+        switch (cmd) {
+            case "quad_status":
+                return Task.FromResult<object>(new {
+                    ok = true,
+                    cmd,
+                    quadOpen = true,
+                    bridge = inst.GetSnapshot(),
+                    tiles = inst.host.GetTileInfosSnapshot(),
+                });
+
+            case "quad_send_prompt": {
+                int slot = GetInt(payload, "slot", -1);
+                string prompt = GetStr(payload, "prompt");
+                if (string.IsNullOrEmpty(prompt)) {
+                    prompt = ".";
+                }
+                if (slot is >= 0 and < 4) {
+                    inst.host.DispatchPromptToTile(slot, prompt, "REMOTE_AGENT");
+                } else {
+                    for (int i = 0; i < 4; i++) {
+                        inst.host.DispatchPromptToTile(i, prompt, "REMOTE_AGENT");
+                    }
+                }
+                return Task.FromResult<object>(new { ok = true, cmd, slot, prompt });
+            }
+
+            case "quad_open_url": {
+                int slot = GetInt(payload, "slot", 0);
+                string url = GetStr(payload, "url");
+                if (slot is < 0 or >= 4 || (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))) {
+                    return Task.FromResult<object>(new { ok = false, cmd, error = "Invalid slot (0..3) or URL." });
+                }
+                inst.host.DispatchOpenUrlOnTile(slot, url);
+                return Task.FromResult<object>(new { ok = true, cmd, slot, url });
+            }
+
+            case "quad_set_zoom": {
+                int pct = Math.Clamp(GetInt(payload, "zoom", 20), 15, 100);
+                inst.host.DispatchSetZoomPercent(pct);
+                return Task.FromResult<object>(new { ok = true, cmd, zoom = pct });
+            }
+
+            case "quad_reload": {
+                int slot = GetInt(payload, "slot", -1);
+                if (slot is >= 0 and < 4) {
+                    inst.host.DispatchReloadTile(slot);
+                } else {
+                    for (int i = 0; i < 4; i++) {
+                        inst.host.DispatchReloadTile(i);
+                    }
+                }
+                return Task.FromResult<object>(new { ok = true, cmd, slot });
+            }
+
+            case "quad_xray":
+                inst.host.DispatchRequestXrayAll();
+                return Task.FromResult<object>(new { ok = true, cmd, message = "Triggered X-Ray on all 4 tiles." });
+
+            default:
+                return Task.FromResult<object>(new { ok = false, cmd, error = $"Unknown Quad command '{cmd}'." });
+        }
+    }
+
+    static async Task<bool> PostJsonAsync(
+        HttpClient client,
+        string url,
+        Dictionary<string, string> headers,
+        object body,
+        CancellationToken ct) {
+        try {
+            using HttpRequestMessage req = new(HttpMethod.Post, url);
+            foreach (KeyValuePair<string, string> kv in headers) {
+                if (!string.IsNullOrEmpty(kv.Value)) {
+                    req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+                }
+            }
+            string json = JsonSerializer.Serialize(body);
+            req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using HttpResponseMessage resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+            return resp.IsSuccessStatusCode;
+        } catch {
+            return false;
+        }
+    }
+
+    static string ScrubActivePairSecret(string text, string pairHex) {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(pairHex) || pairHex.Length < 32) {
+            return text ?? "";
+        }
+        if (text.IndexOf(pairHex, StringComparison.OrdinalIgnoreCase) >= 0) {
+            return text.Replace(pairHex, "[REDACTED_PAIR]", StringComparison.OrdinalIgnoreCase);
+        }
+        return text;
+    }
+
+    static string GetStr(JsonElement el, string name) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
+            ? (prop.GetString() ?? "")
+            : "";
+
+    static int GetInt(JsonElement el, string name, int fallback) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out JsonElement prop) && prop.TryGetInt32(out int v)
+            ? v
+            : fallback;
+
+    void NotifyHostSnapshot() {
+        if (!disposed) {
+            host.OnBridgeSnapshotChanged(GetSnapshot());
+        }
+    }
+
+    public void Dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        lock (activeLock) {
+            if (ReferenceEquals(activeInstance, this)) {
+                activeInstance = null;
+            }
+        }
+        try { cts.Cancel(); } catch { }
+        try { cts.Dispose(); } catch { }
+    }
+}

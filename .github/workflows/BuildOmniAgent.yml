@@ -126,7 +126,7 @@ jobs:
           dotnet publish OmniAgentAndroid/OmniAgentAndroid.csproj \
             -f net11.0-android -c Release \
             -p:ApplicationVersion="$VER_CODE" \
-            -p:ApplicationDisplayVersion="2.1.${{ github.run_number }}" \
+            -p:ApplicationDisplayVersion="2.3.${{ github.run_number }}" \
             -p:AndroidKeyStore=true \
             -p:AndroidSigningKeyStore="$GITHUB_WORKSPACE/cavernize.keystore" \
             -p:AndroidSigningKeyAlias=cavernize \
@@ -149,10 +149,10 @@ jobs:
       - name: Publish versioned OmniAgent GitHub Release (auto-advancing Latest)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v2.1.${{ github.run_number }}
-          name: OmniAgent v2.1.${{ github.run_number }}
+          tag_name: v2.3.${{ github.run_number }}
+          name: OmniAgent v2.3.${{ github.run_number }}
           body: |
-            Signed release for **OmniAgent Companion `v2.1.${{ github.run_number }}`** (Build `#${{ github.run_number }}`, commit `${{ github.sha }}`).
+            Signed release for **OmniAgent Companion `v2.3.${{ github.run_number }}`** (Build `#${{ github.run_number }}`, commit `${{ github.sha }}`).
             - **Zero-Quota Cavernize One UI 9 Design Inheritance:** Auto-synced `OneUiTheme`, `OneUiIconView`, `OneUiComponents`, & SF Pro directly from `guumachadooo/Cavern@master` + live `<10 ms` runtime token sync.
             - **Zero-Click Always-On Automation & Cold-Wake:** Auto-starts on launch/boot/update with persisted 15m JobScheduler watchdog, `OnTaskRemoved` quick-restart, Cavernize launch wake, and Debian daemon Smart Knock wake.
             - **Native System Biometric Overlay (Zero App Window) + StrongBox/TEE Hardware ECDSA:** Invisible translucent host invokes Android/Samsung's native `BiometricPrompt` sheet directly over any app with hardware-bound asymmetric signing.
@@ -167,7 +167,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: omniagent-latest
-          name: OmniAgent v2.1.${{ github.run_number }} (OTA Alias)
+          name: OmniAgent v2.3.${{ github.run_number }} (OTA Alias)
           prerelease: false
           make_latest: false
           files: ${{ runner.temp }}/OmniAgent-Android.apk
