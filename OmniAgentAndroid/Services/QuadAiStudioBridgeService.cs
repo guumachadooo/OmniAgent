@@ -522,6 +522,24 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
     /// sends <c>quad_*</c> commands through Cloudflare Relay.
     /// </summary>
     public static Task<object> ExecuteRemoteCommandAsync(string cmd, JsonElement payload) {
+        if (cmd == "quad_cookie_audit") {
+            GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
+            return Task.FromResult<object>(new {
+                ok = true,
+                cmd,
+                available = jar.Available,
+                hasStrictGoogleSid = jar.HasStrictGoogleSid,
+                hasStrictAccountsLsid = jar.HasStrictAccountsLsid,
+                hasAiStudioOsid = jar.HasAiStudioOsid,
+                hasCompleteSession = jar.HasCompleteSession,
+                googleCount = jar.GoogleNames.Count,
+                accountsCount = jar.AccountsNames.Count,
+                aiStudioCount = jar.AiStudioNames.Count,
+                googleNames = jar.GoogleNames,
+                accountsNames = jar.AccountsNames,
+                aiStudioNames = jar.AiStudioNames,
+            });
+        }
         QuadAiStudioBridgeService inst;
         lock (activeLock) {
             inst = activeInstance;
@@ -536,14 +554,26 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         }
 
         switch (cmd) {
-            case "quad_status":
+            case "quad_status": {
+                GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
                 return Task.FromResult<object>(new {
                     ok = true,
                     cmd,
                     quadOpen = true,
                     bridge = inst.GetSnapshot(),
                     tiles = inst.host.GetTileInfosSnapshot(),
+                    cookieJar = new {
+                        available = jar.Available,
+                        hasStrictGoogleSid = jar.HasStrictGoogleSid,
+                        hasStrictAccountsLsid = jar.HasStrictAccountsLsid,
+                        hasAiStudioOsid = jar.HasAiStudioOsid,
+                        hasCompleteSession = jar.HasCompleteSession,
+                        googleCount = jar.GoogleNames.Count,
+                        accountsCount = jar.AccountsNames.Count,
+                        aiStudioCount = jar.AiStudioNames.Count,
+                    },
                 });
+            }
 
             case "quad_send_prompt": {
                 int slot = GetInt(payload, "slot", -1);

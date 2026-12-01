@@ -7,23 +7,26 @@ using Android.Webkit;
 namespace OmniAgentAndroid.Services;
 
 /// <summary>
-/// Pure parser and Android WebView CookieManager importer for Google session cookies
-/// exported locally by the Cavern Edge/Chrome MV3 extension (cavern_cookie_bundle_v1),
-/// Tampermonkey GM_cookie, Cookie-Editor / EditThisCookie JSON arrays, Netscape cookies.txt,
-/// or raw Cookie headers. Never logs or persists cookie values.
+/// Pure parser, strict HttpOnly/LSID/OSID validator, zero-value CookieManager auditor, and
+/// Android WebView CookieManager importer for Google session cookies exported locally by
+/// Cavern Edge/Chrome MV3 extension (cavern_cookie_bundle_v1), Cookie-Editor / EditThisCookie
+/// JSON arrays, Tampermonkey Beta GM_cookie, Netscape cookies.txt, or raw Cookie headers.
+/// Never logs, returns, or persists raw cookie values.
 /// </summary>
 public static class GoogleSessionCookieImporter {
-    static readonly HashSet<string> GoogleSidCookieNames = new(StringComparer.OrdinalIgnoreCase) {
-        "SID", "HSID", "SSID", "__Secure-1PSID", "__Secure-3PSID",
+    // Strict HttpOnly session cookies on .google.com (excludes non-HttpOnly bare SID/SAPISID)
+    static readonly HashSet<string> StrictGoogleSidCookieNames = new(StringComparer.OrdinalIgnoreCase) {
+        "HSID", "SSID", "__Secure-1PSID", "__Secure-3PSID",
         "__Secure-1PSIDTS", "__Secure-3PSIDTS",
     };
 
-    static readonly HashSet<string> GoogleAccountsCookieNames = new(StringComparer.OrdinalIgnoreCase) {
-        "LSID", "__Host-1PLSID", "__Host-3PLSID", "__Host-GAPS", "ACCOUNT_CHOOSER",
+    // Strict HttpOnly accounts.google.com login cookies (excludes logged-out __Host-GAPS / ACCOUNT_CHOOSER)
+    static readonly HashSet<string> StrictAccountsLsidCookieNames = new(StringComparer.OrdinalIgnoreCase) {
+        "LSID", "__Host-1PLSID", "__Host-3PLSID",
     };
 
     static readonly HashSet<string> AiStudioAuthCookieNames = new(StringComparer.OrdinalIgnoreCase) {
-        "OSID", "__Secure-OSID",
+        "OSID", "__Secure-OSID", "__Host-OSID",
     };
 
     public sealed class ParsedCookie {
@@ -40,13 +43,18 @@ public static class GoogleSessionCookieImporter {
 
     public sealed class ParseResult {
         public List<ParsedCookie> Accepted { get; } = new();
+        public List<string> SafeCookieNames { get; } = new();
         public int RejectedDomainCount { get; set; }
         public int InvalidCount { get; set; }
+        public int HttpOnlyCount { get; set; }
         public bool HasAuthCookies { get; set; }
         public bool HasGoogleSid { get; set; }
+        public bool HasStrictGoogleSid { get; set; }
         public bool HasAccountsAuth { get; set; }
+        public bool HasStrictAccountsLsid { get; set; }
         public bool HasAiStudioAuth { get; set; }
         public string FormatName { get; set; } = "unknown";
+        public string SourceName { get; set; } = "";
         public string Error { get; set; } = "";
     }
 
@@ -55,12 +63,32 @@ public static class GoogleSessionCookieImporter {
         public int ImportedCount { get; set; }
         public int RejectedDomainCount { get; set; }
         public int InvalidCount { get; set; }
+        public int HttpOnlyCount { get; set; }
         public bool HasAuthCookies { get; set; }
         public bool HasGoogleSid { get; set; }
+        public bool HasStrictGoogleSid { get; set; }
         public bool HasAccountsAuth { get; set; }
+        public bool HasStrictAccountsLsid { get; set; }
         public bool HasAiStudioAuth { get; set; }
         public string FormatName { get; set; } = "unknown";
+        public string SourceName { get; set; } = "";
+        public List<string> SafeCookieNames { get; set; } = new();
         public string Error { get; set; } = "";
+    }
+
+    /// <summary>
+    /// Zero-value diagnostic snapshot of Android WebView CookieManager across Google auth domains.
+    /// Stores cookie NAMES only; raw values are discarded immediately during parsing.
+    /// </summary>
+    public sealed class CookieJarAudit {
+        public bool Available { get; set; }
+        public List<string> GoogleNames { get; set; } = new();
+        public List<string> AccountsNames { get; set; } = new();
+        public List<string> AiStudioNames { get; set; } = new();
+        public bool HasStrictGoogleSid { get; set; }
+        public bool HasStrictAccountsLsid { get; set; }
+        public bool HasAiStudioOsid { get; set; }
+        public bool HasCompleteSession => HasStrictGoogleSid && (HasStrictAccountsLsid || HasAiStudioOsid);
     }
 
     /// <summary>
@@ -183,15 +211,22 @@ public static class GoogleSessionCookieImporter {
             }
         }
         res.Accepted.Clear();
+        res.SafeCookieNames.Clear();
+        HashSet<string> seenNames = new(StringComparer.OrdinalIgnoreCase);
         foreach (string k in order) {
-            res.Accepted.Add(dedup[k]);
+            ParsedCookie c = dedup[k];
+            res.Accepted.Add(c);
+            if (seenNames.Add(c.Name) && res.SafeCookieNames.Count < 32) {
+                res.SafeCookieNames.Add(c.Name);
+            }
         }
-        res.HasGoogleSid = res.Accepted.Any(c => GoogleSidCookieNames.Contains(c.Name));
-        res.HasAccountsAuth = res.Accepted.Any(c =>
-            GoogleAccountsCookieNames.Contains(c.Name)
-            || string.Equals((c.Domain ?? "").Trim().TrimStart('.'), "accounts.google.com", StringComparison.OrdinalIgnoreCase));
+        res.HttpOnlyCount = res.Accepted.Count(c => c.HttpOnly);
+        res.HasStrictGoogleSid = res.Accepted.Any(c => StrictGoogleSidCookieNames.Contains(c.Name));
+        res.HasStrictAccountsLsid = res.Accepted.Any(c => StrictAccountsLsidCookieNames.Contains(c.Name));
         res.HasAiStudioAuth = res.Accepted.Any(c => AiStudioAuthCookieNames.Contains(c.Name));
-        res.HasAuthCookies = res.HasGoogleSid || res.HasAccountsAuth || res.HasAiStudioAuth;
+        res.HasGoogleSid = res.HasStrictGoogleSid;
+        res.HasAccountsAuth = res.HasStrictAccountsLsid;
+        res.HasAuthCookies = res.HasStrictGoogleSid || res.HasStrictAccountsLsid || res.HasAiStudioAuth;
     }
 
     static void ParseJsonPayload(string json, ParseResult res) {
@@ -205,12 +240,16 @@ public static class GoogleSessionCookieImporter {
                 } else {
                     res.FormatName = "json_object";
                 }
+                if (root.TryGetProperty("source", out JsonElement srcEl) && srcEl.ValueKind == JsonValueKind.String) {
+                    res.SourceName = srcEl.GetString() ?? "";
+                }
                 if (!root.TryGetProperty("cookies", out arrayEl) || arrayEl.ValueKind != JsonValueKind.Array) {
                     res.Error = "JSON object is missing a 'cookies' array.";
                     return;
                 }
             } else if (root.ValueKind == JsonValueKind.Array) {
                 res.FormatName = "cookie_editor_array";
+                res.SourceName = "cookie_editor";
                 arrayEl = root;
             } else {
                 res.Error = "Unsupported JSON root type.";
@@ -263,6 +302,7 @@ public static class GoogleSessionCookieImporter {
 
     static void ParseNetscapePayload(string text, ParseResult res) {
         res.FormatName = "netscape_cookies_txt";
+        res.SourceName = "netscape_txt";
         string[] lines = text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
         foreach (string rawLine in lines) {
             string line = rawLine.Trim();
@@ -312,6 +352,7 @@ public static class GoogleSessionCookieImporter {
 
     static void ParseRawHeaderFallback(string text, ParseResult res) {
         res.FormatName = "raw_cookie_header";
+        res.SourceName = "raw_header";
         string cleaned = text;
         if (cleaned.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) {
             cleaned = cleaned[7..].Trim();
@@ -329,16 +370,16 @@ public static class GoogleSessionCookieImporter {
                 res.InvalidCount++;
                 continue;
             }
-            string targetDom = name.Contains("OSID", StringComparison.OrdinalIgnoreCase)
+            string targetDom = AiStudioAuthCookieNames.Contains(name)
                 ? "aistudio.google.com"
-                : (GoogleAccountsCookieNames.Contains(name) ? "accounts.google.com" : ".google.com");
+                : (StrictAccountsLsidCookieNames.Contains(name) ? "accounts.google.com" : ".google.com");
             res.Accepted.Add(new ParsedCookie {
                 Name = name,
                 Value = value,
                 Domain = targetDom,
                 Path = "/",
                 Secure = true,
-                HttpOnly = false,
+                HttpOnly = StrictGoogleSidCookieNames.Contains(name) || StrictAccountsLsidCookieNames.Contains(name) || AiStudioAuthCookieNames.Contains(name),
                 HostOnly = !targetDom.StartsWith('.'),
             });
         }
@@ -381,10 +422,50 @@ public static class GoogleSessionCookieImporter {
         return (url, sb.ToString());
     }
 
+    static List<string> ExtractCookieNamesOnly(string rawHeader) {
+        List<string> names = new();
+        if (string.IsNullOrWhiteSpace(rawHeader)) {
+            return names;
+        }
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        string[] parts = rawHeader.Split(';', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string part in parts) {
+            int eq = part.IndexOf('=');
+            string name = (eq > 0 ? part[..eq] : part).Trim();
+            if (IsSafeCookieName(name) && seen.Add(name)) {
+                names.Add(name);
+            }
+        }
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+        return names;
+    }
+
     /// <summary>
-    /// Parses and injects allowed Google session cookies into Android WebView's CookieManager.
-    /// Cookie values are strictly kept in RAM and passed directly to CookieManager; never logged.
+    /// Audits Android WebView's live CookieManager across google.com, accounts.google.com,
+    /// and aistudio.google.com returning cookie NAMES only (zero raw values ever exposed).
     /// </summary>
+    public static CookieJarAudit AuditWebViewCookieJar() {
+        CookieJarAudit audit = new();
+        try {
+            CookieManager cm = CookieManager.Instance;
+            if (cm == null) {
+                return audit;
+            }
+            audit.Available = true;
+            audit.GoogleNames = ExtractCookieNamesOnly(cm.GetCookie("https://google.com/"));
+            audit.AccountsNames = ExtractCookieNamesOnly(cm.GetCookie("https://accounts.google.com/"));
+            audit.AiStudioNames = ExtractCookieNamesOnly(cm.GetCookie("https://aistudio.google.com/"));
+
+            audit.HasStrictGoogleSid = audit.GoogleNames.Any(n => StrictGoogleSidCookieNames.Contains(n))
+                || audit.AiStudioNames.Any(n => StrictGoogleSidCookieNames.Contains(n));
+            audit.HasStrictAccountsLsid = audit.AccountsNames.Any(n => StrictAccountsLsidCookieNames.Contains(n));
+            audit.HasAiStudioOsid = audit.AiStudioNames.Any(n => AiStudioAuthCookieNames.Contains(n));
+        } catch (Exception ex) {
+            OmniLogger.Warn("QUAD", $"CookieJarAudit warning: {ex.Message}");
+        }
+        return audit;
+    }
+
     public static ImportResult ImportIntoWebViewCookieManager(string rawText) {
         ParseResult parsed = Parse(rawText);
         if (!string.IsNullOrEmpty(parsed.Error) || parsed.Accepted.Count == 0) {
@@ -410,7 +491,7 @@ public static class GoogleSessionCookieImporter {
             cm.Flush();
             OmniLogger.Info(
                 "QUAD",
-                $"Session cookies imported (sync): applied={applied}, hasAuth={parsed.HasAuthCookies}, sid={parsed.HasGoogleSid}, accounts={parsed.HasAccountsAuth}, aistudio={parsed.HasAiStudioAuth}, format={parsed.FormatName}");
+                $"Session cookies imported (sync): applied={applied}, httpOnly={parsed.HttpOnlyCount}, strictSid={parsed.HasStrictGoogleSid}, strictLsid={parsed.HasStrictAccountsLsid}, osid={parsed.HasAiStudioAuth}, format={parsed.FormatName}, source={parsed.SourceName}, names=[{string.Join(',', parsed.SafeCookieNames.Take(20))}]");
             return BuildSuccessImportResult(parsed, applied);
         } catch (Exception ex) {
             OmniLogger.Error("QUAD", "Failed to apply session cookies", ex);
@@ -422,11 +503,6 @@ public static class GoogleSessionCookieImporter {
         }
     }
 
-    /// <summary>
-    /// Asynchronously injects allowed Google session cookies into Android WebView's CookieManager
-    /// awaiting each <see cref="IValueCallback"/> confirmation + Flush before any WebView reloads.
-    /// Eliminates the async CookieStore race that causes instant ServiceLogin redirects.
-    /// </summary>
     public static async Task<ImportResult> ImportIntoWebViewCookieManagerAsync(string rawText, CancellationToken ct = default) {
         ParseResult parsed = Parse(rawText);
         if (!string.IsNullOrEmpty(parsed.Error) || parsed.Accepted.Count == 0) {
@@ -465,7 +541,7 @@ public static class GoogleSessionCookieImporter {
             int applied = confirmed > 0 ? confirmed : parsed.Accepted.Count;
             OmniLogger.Info(
                 "QUAD",
-                $"Session cookies imported (async IValueCallback): applied={applied}, confirmed={confirmed}/{parsed.Accepted.Count}, hasAuth={parsed.HasAuthCookies}, sid={parsed.HasGoogleSid}, accounts={parsed.HasAccountsAuth}, aistudio={parsed.HasAiStudioAuth}, format={parsed.FormatName}");
+                $"Session cookies imported (async IValueCallback): applied={applied}, confirmed={confirmed}/{parsed.Accepted.Count}, httpOnly={parsed.HttpOnlyCount}, strictSid={parsed.HasStrictGoogleSid}, strictLsid={parsed.HasStrictAccountsLsid}, osid={parsed.HasAiStudioAuth}, format={parsed.FormatName}, source={parsed.SourceName}, names=[{string.Join(',', parsed.SafeCookieNames.Take(20))}]");
             return BuildSuccessImportResult(parsed, applied);
         } catch (Exception ex) {
             OmniLogger.Error("QUAD", "Failed to apply session cookies async", ex);
@@ -482,11 +558,16 @@ public static class GoogleSessionCookieImporter {
         ImportedCount = 0,
         RejectedDomainCount = parsed.RejectedDomainCount,
         InvalidCount = parsed.InvalidCount,
+        HttpOnlyCount = parsed.HttpOnlyCount,
         HasAuthCookies = parsed.HasAuthCookies,
         HasGoogleSid = parsed.HasGoogleSid,
+        HasStrictGoogleSid = parsed.HasStrictGoogleSid,
         HasAccountsAuth = parsed.HasAccountsAuth,
+        HasStrictAccountsLsid = parsed.HasStrictAccountsLsid,
         HasAiStudioAuth = parsed.HasAiStudioAuth,
         FormatName = parsed.FormatName,
+        SourceName = parsed.SourceName,
+        SafeCookieNames = new List<string>(parsed.SafeCookieNames),
         Error = string.IsNullOrEmpty(parsed.Error) ? "No valid Google cookies found." : parsed.Error,
     };
 
@@ -495,16 +576,18 @@ public static class GoogleSessionCookieImporter {
         ImportedCount = applied,
         RejectedDomainCount = parsed.RejectedDomainCount,
         InvalidCount = parsed.InvalidCount,
+        HttpOnlyCount = parsed.HttpOnlyCount,
         HasAuthCookies = parsed.HasAuthCookies,
         HasGoogleSid = parsed.HasGoogleSid,
+        HasStrictGoogleSid = parsed.HasStrictGoogleSid,
         HasAccountsAuth = parsed.HasAccountsAuth,
+        HasStrictAccountsLsid = parsed.HasStrictAccountsLsid,
         HasAiStudioAuth = parsed.HasAiStudioAuth,
         FormatName = parsed.FormatName,
+        SourceName = parsed.SourceName,
+        SafeCookieNames = new List<string>(parsed.SafeCookieNames),
     };
 
-    /// <summary>
-    /// Clears all WebView session cookies cleanly (must be invoked only after user confirmation).
-    /// </summary>
     public static void ClearWebViewSession() {
         try {
             CookieManager cm = CookieManager.Instance;
@@ -518,9 +601,6 @@ public static class GoogleSessionCookieImporter {
         }
     }
 
-    /// <summary>
-    /// Asynchronously clears all WebView session cookies awaiting <see cref="IValueCallback"/> + Flush.
-    /// </summary>
     public static async Task ClearWebViewSessionAsync(CancellationToken ct = default) {
         try {
             CookieManager cm = CookieManager.Instance;
@@ -538,20 +618,23 @@ public static class GoogleSessionCookieImporter {
 
     sealed class CookieBoolCallback(TaskCompletionSource<bool> tcs) : Java.Lang.Object, IValueCallback {
         public void OnReceiveValue(Java.Lang.Object value) {
-            bool ok = value is Java.Lang.Boolean b && b.BooleanValue();
+            bool ok = true;
+            if (value is Java.Lang.Boolean jb) {
+                ok = jb.BooleanValue();
+            }
             tcs.TrySetResult(ok);
         }
     }
 
-    static string ReadString(JsonElement obj, string key) {
-        if (obj.TryGetProperty(key, out JsonElement el) && el.ValueKind == JsonValueKind.String) {
-            return el.GetString() ?? "";
+    static string ReadString(JsonElement obj, string prop) {
+        if (!obj.TryGetProperty(prop, out JsonElement el)) {
+            return "";
         }
-        return "";
+        return el.ValueKind == JsonValueKind.String ? (el.GetString() ?? "") : "";
     }
 
-    static bool ReadBool(JsonElement obj, string key, bool defaultVal) {
-        if (!obj.TryGetProperty(key, out JsonElement el)) {
+    static bool ReadBool(JsonElement obj, string prop, bool defaultVal) {
+        if (!obj.TryGetProperty(prop, out JsonElement el)) {
             return defaultVal;
         }
         return el.ValueKind switch {
@@ -561,8 +644,8 @@ public static class GoogleSessionCookieImporter {
         };
     }
 
-    static double? ReadDouble(JsonElement obj, string key) {
-        if (!obj.TryGetProperty(key, out JsonElement el)) {
+    static double? ReadDouble(JsonElement obj, string prop) {
+        if (!obj.TryGetProperty(prop, out JsonElement el)) {
             return null;
         }
         if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out double d)) {

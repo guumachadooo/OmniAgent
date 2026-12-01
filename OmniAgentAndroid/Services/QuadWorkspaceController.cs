@@ -1310,28 +1310,7 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         }
     }
 
-    void OpenAiStudioInBrowser() {
-        try {
-            string[] edgePackages = ["com.microsoft.emmx", "com.microsoft.emmx.canary", "com.microsoft.emmx.beta"];
-            foreach (string pkg in edgePackages) {
-                try {
-                    Intent edgeIntent = new(Intent.ActionView, Android.Net.Uri.Parse(DefaultQuadHomeUrl));
-                    edgeIntent.SetPackage(pkg);
-                    edgeIntent.AddFlags(ActivityFlags.NewTask);
-                    activity.StartActivity(edgeIntent);
-                    return;
-                } catch {
-                    // Try next browser
-                }
-            }
-            Intent fallback = new(Intent.ActionView, Android.Net.Uri.Parse(DefaultQuadHomeUrl));
-            fallback.AddFlags(ActivityFlags.NewTask);
-            activity.StartActivity(fallback);
-        } catch (Exception ex) {
-            OmniLogger.Error("QUAD", "Could not open AI Studio in system browser", ex);
-            ShowToast(ex.Message);
-        }
-    }
+    void OpenAiStudioInBrowser() => OpenUrlInEdgeOrBrowser(DefaultQuadHomeUrl);
 
     void ShowSessionHelpModal() {
         LinearLayout box = new(activity) { Orientation = Orientation.Vertical };
@@ -1465,9 +1444,20 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             if (fromClipboard) {
                 ClearClipboardBestEffort();
             }
-            if (!res.HasAuthCookies) {
-                ShowToast(string.Format(S["QuadSessionNoAuthWarnFmt"], res.ImportedCount), longDuration: true);
-            } else if (!res.HasAccountsAuth) {
+            GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
+            RefreshClipboardHintState();
+
+            if (!jar.HasCompleteSession) {
+                // Honest diagnostic: never claim success when HttpOnly/HSID/LSID/OSID are missing!
+                bannerDismissedManually = false;
+                if (authBanner != null) {
+                    authBanner.Visibility = ViewStates.Visible;
+                }
+                ShowIncompleteCookiesDiagnosticDialog(res, jar);
+                return;
+            }
+
+            if (!jar.HasStrictAccountsLsid) {
                 ShowToast(string.Format(S["QuadSessionMissingAccountsWarnFmt"], res.ImportedCount), longDuration: true);
             } else {
                 string msg = string.Format(S["QuadSessionImportedFmt"], res.ImportedCount);
@@ -1480,7 +1470,6 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
             if (authBanner != null) {
                 authBanner.Visibility = ViewStates.Gone;
             }
-            RefreshClipboardHintState();
             LoadHomeAllTiles();
         });
     }

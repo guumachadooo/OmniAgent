@@ -876,6 +876,7 @@ public sealed class OmniAgentForegroundService : Service {
                 }
 
                 case "quad_status":
+                case "quad_cookie_audit":
                 case "quad_send_prompt":
                 case "quad_open_url":
                 case "quad_set_zoom":
