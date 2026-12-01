@@ -295,6 +295,9 @@ public sealed class OmniStrings {
         ["QuadChooserTitle"] = "Choose Photo, Video or File",
         ["QuadCameraActionLabel"] = "Take Photo",
         ["QuadVideoActionLabel"] = "Record Video",
+        ["QuadNewChatOkToastFmt"] = "Started new chat on T{0}.",
+        ["QuadNewChatBusyToastFmt"] = "T{0} is still running — wait until it finishes before starting a new chat.",
+        ["QuadNewChatFailToastFmt"] = "Could not start new chat on T{0} ({1}).",
     };
 
     static Dictionary<string, string> CreatePortuguese() => new(StringComparer.Ordinal) {
@@ -558,5 +561,8 @@ public sealed class OmniStrings {
         ["QuadChooserTitle"] = "Escolher Foto, Vídeo ou Arquivo",
         ["QuadCameraActionLabel"] = "Tirar Foto",
         ["QuadVideoActionLabel"] = "Gravar Vídeo",
+        ["QuadNewChatOkToastFmt"] = "Novo chat iniciado em T{0}.",
+        ["QuadNewChatBusyToastFmt"] = "T{0} ainda está rodando — aguarde terminar antes de criar um novo chat.",
+        ["QuadNewChatFailToastFmt"] = "Não foi possível criar novo chat em T{0} ({1}).",
     };
 }

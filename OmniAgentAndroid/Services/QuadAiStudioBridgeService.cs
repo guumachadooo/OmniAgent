@@ -39,6 +39,7 @@ public interface IQuadActivityHost {
     void DispatchReloadTile(int slotIndex);
     void DispatchRequestXrayAll();
     void DispatchForceSyncAll();
+    void DispatchTileRpcCommand(int slotIndex, string requestId, string commandName, string argsJson, string fallbackJs);
     QuadTileInfo[] GetTileInfosSnapshot();
     int CurrentZoomPercent { get; }
 }
@@ -53,7 +54,7 @@ public interface IQuadActivityHost {
 /// for <see cref="OmniAgentForegroundService"/>.
 /// </summary>
 public sealed class QuadAiStudioBridgeService : IDisposable {
-    const string SourceTag = "omniagent-quad/2.3.27";
+    const string SourceTag = "omniagent-quad/2.3.30";
 
     static readonly object activeLock = new();
     static QuadAiStudioBridgeService activeInstance;
@@ -70,6 +71,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
     readonly ConcurrentDictionary<string, string> thoughtVault = new(StringComparer.Ordinal);
     readonly SlotTelemetry[] slotState = [new(0), new(1), new(2), new(3)];
     readonly SemaphoreSlim[] slotSyncGates = [new(1, 1), new(1, 1), new(1, 1), new(1, 1)];
+    readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> pendingRpc = new(StringComparer.Ordinal);
 
     string cloudStatus = "idle";
     string localStatus = "idle";
@@ -184,6 +186,18 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                     int nextSlot = (slotIndex + 1) % 4;
                     OmniSettingsStore.AppendActivity("QUAD", $"Auto-failover: sending \".\" to Tile T{nextSlot + 1}.");
                     host.DispatchPromptToTile(nextSlot, ".", "QUOTA_FAILOVER");
+                }
+                return;
+            }
+
+            if (msgType == "rpc_result") {
+                string reqId = GetStr(root, "requestId");
+                if (!string.IsNullOrEmpty(reqId) && pendingRpc.TryRemove(reqId, out TaskCompletionSource<JsonElement> tcs)) {
+                    if (root.TryGetProperty("result", out JsonElement resEl)) {
+                        tcs.TrySetResult(resEl.Clone());
+                    } else {
+                        tcs.TrySetResult(root.Clone());
+                    }
                 }
                 return;
             }
@@ -521,10 +535,63 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
     /// Remote native control hook called by <see cref="OmniAgentForegroundService"/> when an agent
     /// sends <c>quad_*</c> commands through Cloudflare Relay.
     /// </summary>
-    public static Task<object> ExecuteRemoteCommandAsync(string cmd, JsonElement payload) {
+    public async Task<(bool Ok, JsonElement Result, string Error)> ExecuteTileRpcAsync(
+        int slotIndex,
+        string commandName,
+        object argsObj,
+        int timeoutMs = 10000) {
+        if (disposed) {
+            return (false, default, "Quad bridge disposed.");
+        }
+        if (slotIndex is < 0 or >= 4) {
+            return (false, default, "Invalid slot (0..3).");
+        }
+        string reqId = $"rpc_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Guid.NewGuid():N}"[..28];
+        string argsJson = argsObj != null ? JsonSerializer.Serialize(argsObj) : "{}";
+        TaskCompletionSource<JsonElement> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        pendingRpc[reqId] = tcs;
+        try {
+            string fallbackJs = QuadEmbeddedBridgeScript.BuildRpcCommandJs(reqId, commandName, argsJson);
+            host.DispatchTileRpcCommand(slotIndex, reqId, commandName, argsJson, fallbackJs);
+            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            timeoutCts.CancelAfter(Math.Clamp(timeoutMs, 1500, 30000));
+            using (timeoutCts.Token.Register(() => tcs.TrySetCanceled())) {
+                JsonElement res = await tcs.Task.ConfigureAwait(false);
+                return (true, res, "");
+            }
+        } catch (OperationCanceledException) {
+            return (false, default, $"Timed out waiting for T{slotIndex + 1} '{commandName}' response ({timeoutMs}ms).");
+        } catch (Exception ex) {
+            return (false, default, ex.Message);
+        } finally {
+            pendingRpc.TryRemove(reqId, out _);
+        }
+    }
+
+    public async Task<(bool Ok, string Status, string Detail)> TriggerNewChatFromUiAsync(int slotIndex) {
+        (bool rpcOk, JsonElement res, string err) = await ExecuteTileRpcAsync(
+            slotIndex,
+            "new_chat",
+            new { waitIdleMs = 0, listOnly = false },
+            timeoutMs: 12000).ConfigureAwait(false);
+        if (!rpcOk) {
+            return (false, "rpc_timeout", err);
+        }
+        bool ok = res.ValueKind == JsonValueKind.Object && res.TryGetProperty("ok", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.True;
+        string status = GetStr(res, "status");
+        string busyReason = GetStr(res, "busyReason");
+        if (ok) {
+            OmniSettingsStore.AppendActivity("QUAD", $"Tile T{slotIndex + 1} started new chat ({status}).");
+        } else {
+            OmniSettingsStore.AppendActivity("QUAD", $"Tile T{slotIndex + 1} new chat skipped ({status}: {busyReason}).");
+        }
+        return (ok, status, !string.IsNullOrEmpty(busyReason) ? busyReason : status);
+    }
+
+    public static async Task<object> ExecuteRemoteCommandAsync(string cmd, JsonElement payload) {
         if (cmd == "quad_cookie_audit") {
             GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
-            return Task.FromResult<object>(new {
+            return new {
                 ok = true,
                 cmd,
                 available = jar.Available,
@@ -538,25 +605,25 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                 googleNames = jar.GoogleNames,
                 accountsNames = jar.AccountsNames,
                 aiStudioNames = jar.AiStudioNames,
-            });
+            };
         }
         QuadAiStudioBridgeService inst;
         lock (activeLock) {
             inst = activeInstance;
         }
         if (inst == null || inst.disposed) {
-            return Task.FromResult<object>(new {
+            return new {
                 ok = false,
                 cmd,
                 quadOpen = false,
                 error = "Quad 2x2 AI Studio activity is not currently open in foreground.",
-            });
+            };
         }
 
         switch (cmd) {
             case "quad_status": {
                 GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
-                return Task.FromResult<object>(new {
+                return new {
                     ok = true,
                     cmd,
                     quadOpen = true,
@@ -572,7 +639,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                         accountsCount = jar.AccountsNames.Count,
                         aiStudioCount = jar.AiStudioNames.Count,
                     },
-                });
+                };
             }
 
             case "quad_send_prompt": {
@@ -588,23 +655,23 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                         inst.host.DispatchPromptToTile(i, prompt, "REMOTE_AGENT");
                     }
                 }
-                return Task.FromResult<object>(new { ok = true, cmd, slot, prompt });
+                return new { ok = true, cmd, slot, prompt };
             }
 
             case "quad_open_url": {
                 int slot = GetInt(payload, "slot", 0);
                 string url = GetStr(payload, "url");
                 if (slot is < 0 or >= 4 || (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))) {
-                    return Task.FromResult<object>(new { ok = false, cmd, error = "Invalid slot (0..3) or URL." });
+                    return new { ok = false, cmd, error = "Invalid slot (0..3) or URL." };
                 }
                 inst.host.DispatchOpenUrlOnTile(slot, url);
-                return Task.FromResult<object>(new { ok = true, cmd, slot, url });
+                return new { ok = true, cmd, slot, url };
             }
 
             case "quad_set_zoom": {
                 int pct = Math.Clamp(GetInt(payload, "zoom", 20), 15, 100);
                 inst.host.DispatchSetZoomPercent(pct);
-                return Task.FromResult<object>(new { ok = true, cmd, zoom = pct });
+                return new { ok = true, cmd, zoom = pct };
             }
 
             case "quad_reload": {
@@ -616,15 +683,118 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                         inst.host.DispatchReloadTile(i);
                     }
                 }
-                return Task.FromResult<object>(new { ok = true, cmd, slot });
+                return new { ok = true, cmd, slot };
             }
 
             case "quad_xray":
                 inst.host.DispatchRequestXrayAll();
-                return Task.FromResult<object>(new { ok = true, cmd, message = "Triggered X-Ray on all 4 tiles." });
+                return new { ok = true, cmd, message = "Triggered X-Ray on all 4 tiles." };
+
+            case "quad_inspect_dom": {
+                int slot = GetInt(payload, "slot", 0);
+                if (slot is < 0 or >= 4) {
+                    return new { ok = false, cmd, error = "Invalid slot (0..3)." };
+                }
+                string mode = GetStr(payload, "mode");
+                if (string.IsNullOrEmpty(mode)) {
+                    mode = "chat_controls";
+                }
+                bool peekPlusMenu = GetBool(payload, "peekPlusMenu", false);
+                int timeoutMs = Math.Clamp(GetInt(payload, "timeoutMs", 8000), 2000, 15000);
+                (bool rpcOk, JsonElement res, string err) = await inst.ExecuteTileRpcAsync(
+                    slot,
+                    "inspect_dom",
+                    new { mode, peekPlusMenu },
+                    timeoutMs).ConfigureAwait(false);
+                if (!rpcOk) {
+                    return new { ok = false, cmd, slot, error = err };
+                }
+                return new { ok = true, cmd, slot, result = res };
+            }
+
+            case "quad_new_chat": {
+                int slot = GetInt(payload, "slot", 0);
+                if (slot is < 0 or >= 4) {
+                    return new { ok = false, cmd, error = "Invalid slot (0..3)." };
+                }
+                int waitIdleMs = Math.Clamp(GetInt(payload, "waitIdleMs", 0), 0, 15000);
+                bool listOnly = GetBool(payload, "listOnly", false);
+                int timeoutMs = Math.Clamp(GetInt(payload, "timeoutMs", 12000 + waitIdleMs), 3000, 28000);
+                (bool rpcOk, JsonElement res, string err) = await inst.ExecuteTileRpcAsync(
+                    slot,
+                    "new_chat",
+                    new { waitIdleMs, listOnly },
+                    timeoutMs).ConfigureAwait(false);
+                if (!rpcOk) {
+                    return new { ok = false, cmd, slot, error = err };
+                }
+                bool resOk = res.ValueKind == JsonValueKind.Object &&
+                    res.TryGetProperty("ok", out JsonElement okEl) &&
+                    okEl.ValueKind == JsonValueKind.True;
+                string status = GetStr(res, "status");
+                OmniSettingsStore.AppendActivity("QUAD", $"Remote quad_new_chat on T{slot + 1}: ok={resOk} status={status}");
+                return new { ok = resOk, cmd, slot, result = res };
+            }
+
+            case "quad_set_mode": {
+                int slot = GetInt(payload, "slot", 0);
+                if (slot is < 0 or >= 4) {
+                    return new { ok = false, cmd, error = "Invalid slot (0..3)." };
+                }
+                string mode = GetStr(payload, "mode");
+                string fallbackMode = GetStr(payload, "fallbackMode");
+                bool listOnly = GetBool(payload, "listOnly", false);
+                if (!listOnly && string.IsNullOrWhiteSpace(mode)) {
+                    return new { ok = false, cmd, slot, error = "Missing 'mode' (e.g. 'max', 'plan', 'default') or set listOnly=true." };
+                }
+                int waitIdleMs = Math.Clamp(GetInt(payload, "waitIdleMs", 0), 0, 15000);
+                int timeoutMs = Math.Clamp(GetInt(payload, "timeoutMs", 10000 + waitIdleMs), 3000, 26000);
+                (bool rpcOk, JsonElement res, string err) = await inst.ExecuteTileRpcAsync(
+                    slot,
+                    "set_mode",
+                    new { mode, fallbackMode, listOnly, waitIdleMs },
+                    timeoutMs).ConfigureAwait(false);
+                if (!rpcOk) {
+                    return new { ok = false, cmd, slot, error = err };
+                }
+                bool resOk = res.ValueKind == JsonValueKind.Object &&
+                    res.TryGetProperty("ok", out JsonElement okEl) &&
+                    okEl.ValueKind == JsonValueKind.True;
+                string status = GetStr(res, "status");
+                OmniSettingsStore.AppendActivity("QUAD", $"Remote quad_set_mode on T{slot + 1} ({mode}): ok={resOk} status={status}");
+                return new { ok = resOk, cmd, slot, result = res };
+            }
+
+            case "quad_set_model": {
+                int slot = GetInt(payload, "slot", 0);
+                if (slot is < 0 or >= 4) {
+                    return new { ok = false, cmd, error = "Invalid slot (0..3)." };
+                }
+                string model = GetStr(payload, "model");
+                bool listOnly = GetBool(payload, "listOnly", false);
+                if (!listOnly && string.IsNullOrWhiteSpace(model)) {
+                    return new { ok = false, cmd, slot, error = "Missing 'model' (e.g. 'gemini 4 neon', 'flash', 'pro') or set listOnly=true." };
+                }
+                int waitIdleMs = Math.Clamp(GetInt(payload, "waitIdleMs", 0), 0, 15000);
+                int timeoutMs = Math.Clamp(GetInt(payload, "timeoutMs", 12000 + waitIdleMs), 3000, 28000);
+                (bool rpcOk, JsonElement res, string err) = await inst.ExecuteTileRpcAsync(
+                    slot,
+                    "set_model",
+                    new { model, listOnly, waitIdleMs },
+                    timeoutMs).ConfigureAwait(false);
+                if (!rpcOk) {
+                    return new { ok = false, cmd, slot, error = err };
+                }
+                bool resOk = res.ValueKind == JsonValueKind.Object &&
+                    res.TryGetProperty("ok", out JsonElement okEl) &&
+                    okEl.ValueKind == JsonValueKind.True;
+                string status = GetStr(res, "status");
+                OmniSettingsStore.AppendActivity("QUAD", $"Remote quad_set_model on T{slot + 1} ({model}): ok={resOk} status={status}");
+                return new { ok = resOk, cmd, slot, result = res };
+            }
 
             default:
-                return Task.FromResult<object>(new { ok = false, cmd, error = $"Unknown Quad command '{cmd}'." });
+                return new { ok = false, cmd, error = $"Unknown Quad command '{cmd}'." };
         }
     }
 
@@ -673,6 +843,14 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
             ? v
             : fallback;
 
+    static bool GetBool(JsonElement el, string name, bool fallback) {
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out JsonElement prop)) {
+            if (prop.ValueKind == JsonValueKind.True) return true;
+            if (prop.ValueKind == JsonValueKind.False) return false;
+        }
+        return fallback;
+    }
+
     void NotifyHostSnapshot() {
         if (!disposed) {
             host.OnBridgeSnapshotChanged(GetSnapshot());
@@ -689,6 +867,10 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
                 activeInstance = null;
             }
         }
+        foreach (KeyValuePair<string, TaskCompletionSource<JsonElement>> kv in pendingRpc) {
+            kv.Value.TrySetCanceled();
+        }
+        pendingRpc.Clear();
         try { cts.Cancel(); } catch { }
         try { cts.Dispose(); } catch { }
     }

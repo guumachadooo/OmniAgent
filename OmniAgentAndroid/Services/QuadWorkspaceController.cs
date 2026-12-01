@@ -422,6 +422,10 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         title.Click += (_, _) => OpenTileUrlDialog(index);
         head.AddView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
 
+        TextView newChatBtn = MakeMiniIconBtn("+");
+        newChatBtn.Click += (_, _) => TriggerNewChatOnTile(index);
+        head.AddView(newChatBtn);
+
         TextView sendDotBtn = MakeMiniIconBtn("•");
         sendDotBtn.Click += (_, _) => SendPromptToTile(index, ".");
         head.AddView(sendDotBtn);
@@ -1204,6 +1208,27 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         });
     }
 
+    public void DispatchTileRpcCommand(int slotIndex, string requestId, string commandName, string argsJson, string fallbackJs) {
+        activity.RunOnUiThread(() => {
+            if (isDisposed || slotIndex < 0 || slotIndex >= tiles.Length) {
+                return;
+            }
+            JsonElement parsedArgs = default;
+            bool hasArgs = false;
+            try {
+                using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
+                parsedArgs = doc.RootElement.Clone();
+                hasArgs = true;
+            } catch {
+                hasArgs = false;
+            }
+            object cmdObj = hasArgs
+                ? new { cmd = commandName, requestId, args = parsedArgs }
+                : new { cmd = commandName, requestId };
+            SendNativeCommandToTile(slotIndex, cmdObj, fallbackJs);
+        });
+    }
+
     public QuadTileInfo[] GetTileInfosSnapshot() {
         QuadTileInfo[] list = new QuadTileInfo[tiles.Length];
         for (int i = 0; i < tiles.Length; i++) {
@@ -1500,6 +1525,27 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
         } catch {
             // Best effort
         }
+    }
+
+    void TriggerNewChatOnTile(int index) {
+        if (isDisposed || index < 0 || index >= tiles.Length || bridgeService == null) {
+            return;
+        }
+        _ = Task.Run(async () => {
+            (bool ok, string status, string detail) = await bridgeService.TriggerNewChatFromUiAsync(index).ConfigureAwait(false);
+            activity.RunOnUiThread(() => {
+                if (isDisposed) {
+                    return;
+                }
+                if (ok) {
+                    ShowToast(string.Format(S["QuadNewChatOkToastFmt"], index + 1));
+                } else if (status is "busy" or "busy_timeout") {
+                    ShowToast(string.Format(S["QuadNewChatBusyToastFmt"], index + 1), longDuration: true);
+                } else {
+                    ShowToast(string.Format(S["QuadNewChatFailToastFmt"], index + 1, detail), longDuration: true);
+                }
+            });
+        });
     }
 
     void SendPromptToTile(int index, string promptText) {

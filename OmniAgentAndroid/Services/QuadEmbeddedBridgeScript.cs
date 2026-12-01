@@ -12,7 +12,7 @@ namespace OmniAgentAndroid.Services;
 /// 3) Captures streaming Thinking, chat turns, tool transitions, X-Ray skeletons, and quota exhaustion
 ///    and streams them directly to C# RAM over native <c>WebMessagePort</c> (zero secrets in JS, zero localhost).
 /// </summary>
-public static class QuadEmbeddedBridgeScript {
+public static partial class QuadEmbeddedBridgeScript {
     public const string PortInitMarker = "__OMNI_PORT_INIT__";
 
     /// <summary>
@@ -63,12 +63,20 @@ public static class QuadEmbeddedBridgeScript {
                $"return 'sent';}}catch(e){{return 'err';}}}})();";
     }
 
+    public static string BuildRpcCommandJs(string requestId, string commandName, string argsJson) {
+        string reqEnc = JsonSerializer.Serialize(requestId ?? "");
+        string cmdEnc = JsonSerializer.Serialize(commandName ?? "");
+        string safeArgs = string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson;
+        return $"(function(){{if(typeof window.__omniHandleRpc==='function'){{window.__omniHandleRpc({reqEnc},{cmdEnc},{safeArgs});return 'dispatched';}}return 'bridge_not_ready';}})();";
+    }
+
     public static string BuildBootstrapJs(int slotIndex, int virtualWidthPx, double fitScale, bool mirrorEnabled) {
         int slot = Math.Clamp(slotIndex, 0, 3);
         int w = Math.Clamp(virtualWidthPx, 180, 2400);
         string s = Math.Clamp(fitScale, 0.10, 3.0).ToString("0.####", CultureInfo.InvariantCulture);
         string mir = mirrorEnabled ? "true" : "false";
         return CoreSensorJs
+            .Replace("__OMNI_RPC_CONTROLS__", RpcControlsJs)
             .Replace("__SLOT_INDEX__", slot.ToString(CultureInfo.InvariantCulture))
             .Replace("__INIT_WIDTH__", w.ToString(CultureInfo.InvariantCulture))
             .Replace("__INIT_SCALE__", s)
@@ -758,7 +766,7 @@ public static class QuadEmbeddedBridgeScript {
     } catch (_e) {}
     var report = {
       schemaVersion: 2,
-      capturedBy: "omniagent-quad/2.3.27",
+      capturedBy: "omniagent-quad/2.3.30",
       slotIndex: state.slotIndex,
       accountSlot: getAccountSlotLabel(),
       urlPath: sanitizeUrlPath(window.location.href),
@@ -833,6 +841,9 @@ public static class QuadEmbeddedBridgeScript {
     }
   }
   window.__omniSendPrompt = sendPromptInPage;
+
+__OMNI_RPC_CONTROLS__
+
 
   function syncNow(forceAll) {
     if (!state.mirrorEnabled && !forceAll) return;
@@ -964,6 +975,10 @@ public static class QuadEmbeddedBridgeScript {
             else if (cmd.cmd === "send_prompt") sendPromptInPage(cmd.prompt || ".");
             else if (cmd.cmd === "set_viewport") applyViewport(cmd.width, cmd.scale, true);
             else if (cmd.cmd === "set_mirror") window.__omniSetMirrorEnabled(cmd.enabled);
+            else if (cmd.cmd === "inspect_dom") handleTileRpc(cmd.requestId, "inspect_dom", cmd.args || {});
+            else if (cmd.cmd === "new_chat") handleTileRpc(cmd.requestId, "new_chat", cmd.args || {});
+            else if (cmd.cmd === "set_mode") handleTileRpc(cmd.requestId, "set_mode", cmd.args || {});
+            else if (cmd.cmd === "set_model") handleTileRpc(cmd.requestId, "set_model", cmd.args || {});
           } catch (_e) {}
         };
         emitToNative({

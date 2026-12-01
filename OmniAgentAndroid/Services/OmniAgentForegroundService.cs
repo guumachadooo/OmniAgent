@@ -882,6 +882,10 @@ public sealed class OmniAgentForegroundService : Service {
                 case "quad_set_zoom":
                 case "quad_reload":
                 case "quad_xray":
+                case "quad_inspect_dom":
+                case "quad_new_chat":
+                case "quad_set_mode":
+                case "quad_set_model":
                     return await QuadAiStudioBridgeService.ExecuteRemoteCommandAsync(cmd, argsEl).ConfigureAwait(false);
 
                 case "open_cavernize": {
