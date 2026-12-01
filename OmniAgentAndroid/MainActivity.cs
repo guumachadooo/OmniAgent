@@ -27,8 +27,11 @@ namespace OmniAgentAndroid;
     MainLauncher = true,
     Theme = "@style/OmniAgentTheme",
     LaunchMode = LaunchMode.SingleTask,
+    HardwareAccelerated = true,
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.UiMode | ConfigChanges.KeyboardHidden)]
 public sealed partial class MainActivity : Activity {
+    public const string ExtraOpenQuad = "omni_open_quad";
+
     const int ReqPostNotifications = 4101;
     const int ReqTermuxRunCommand = 4102;
 
@@ -38,6 +41,10 @@ public sealed partial class MainActivity : Activity {
     const int TabSettingsIndex = 3;
 
     OmniSettingsStore store;
+    FrameLayout mainShellLayer;
+    FrameLayout quadOverlayHost;
+    QuadWorkspaceController quadWorkspace;
+    bool isQuadVisible;
     OneUiBackdropView backdropView;
     FrameLayout contentHost;
     OneUiFrostedCapsuleView bottomDock;
@@ -50,8 +57,11 @@ public sealed partial class MainActivity : Activity {
     static int autoRecreateCountThisProcess;
 
     int activeTabIndex = TabHubIndex;
+    int leftInsetPx;
     int topInsetPx;
+    int rightInsetPx;
     int bottomInsetPx;
+    int imeBottomInsetPx;
     int lastAppliedTopPad = -1;
     int lastAppliedBottomPad = -1;
     int lastAppliedDockMargin = -1;
@@ -79,10 +89,13 @@ public sealed partial class MainActivity : Activity {
         OneUiTheme.Initialize(this);
         CavernizeDesignSyncService.ApplyCachedTokensIfPresent(this);
 
-        ConfigureEdgeToEdge();
         BuildShellUi();
+        ConfigureEdgeToEdge();
         RegisterPredictiveBack();
         RequestInitialPermissions();
+        if (Intent?.GetBooleanExtra(ExtraOpenQuad, false) == true) {
+            uiHandler.Post(OpenOrRevealQuadWorkspace);
+        }
 
         // Zero-click Always-On automation off the UI thread so startup stays 120Hz silky smooth.
         Context appCtx = ApplicationContext ?? this;
@@ -119,6 +132,7 @@ public sealed partial class MainActivity : Activity {
         Context appCtx = ApplicationContext ?? this;
         _ = Task.Run(() => OmniAgentForegroundService.EnsureAlwaysOn(appCtx));
         RefreshAllVisibleState(probeDebian: activeTabIndex == TabBridgeIndex);
+        quadWorkspace?.OnActivityResume(isQuadVisible);
         bottomDock?.Post(() => {
             if (!IsFinishing && !IsDestroyed) {
                 bottomDock?.RefreshBlur(force: true);
@@ -126,7 +140,23 @@ public sealed partial class MainActivity : Activity {
         });
     }
 
+    protected override void OnNewIntent(Intent intent) {
+        base.OnNewIntent(intent);
+        if (intent != null) {
+            Intent = intent;
+            if (intent.GetBooleanExtra(ExtraOpenQuad, false)) {
+                OpenOrRevealQuadWorkspace();
+            }
+        }
+    }
+
+    protected override void OnActivityResult(int requestCode, Result resultCode, Intent data) {
+        base.OnActivityResult(requestCode, resultCode, data);
+        quadWorkspace?.OnActivityResult(requestCode, resultCode, data);
+    }
+
     protected override void OnDestroy() {
+        CloseQuadWorkspace(showToast: false, updateUi: false);
         try {
             filesLoadCts?.Cancel();
             filesLoadCts?.Dispose();
@@ -150,6 +180,9 @@ public sealed partial class MainActivity : Activity {
 
     public override void OnRequestPermissionsResult(int requestCode, string[] permissions, Permission[] grantResults) {
         base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (quadWorkspace != null && quadWorkspace.OnRequestPermissionsResult(requestCode, permissions, grantResults)) {
+            return;
+        }
         if (requestCode == ReqTermuxRunCommand) {
             bool granted = grantResults is { Length: > 0 } && grantResults[0] == Permission.Granted;
             if (granted) {
@@ -167,21 +200,33 @@ public sealed partial class MainActivity : Activity {
     }
 
     void ConfigureEdgeToEdge() {
-        if (Window == null) {
-            return;
-        }
-        if (OperatingSystem.IsAndroidVersionAtLeast(30) && !OperatingSystem.IsAndroidVersionAtLeast(35)) {
+        try {
+            Window win = Window;
+            if (win == null) {
+                return;
+            }
+            // Ensure DecorView is installed before accessing WindowInsetsController
+            // (PhoneWindow.getInsetsController() throws NPE if mDecor is still null).
+            View decor = win.DecorView;
+            if (decor == null) {
+                return;
+            }
+            if (OperatingSystem.IsAndroidVersionAtLeast(30) && !OperatingSystem.IsAndroidVersionAtLeast(35)) {
 #pragma warning disable CA1422
-            Window.SetDecorFitsSystemWindows(false);
+                win.SetDecorFitsSystemWindows(false);
 #pragma warning restore CA1422
-        }
-        if (OperatingSystem.IsAndroidVersionAtLeast(30)) {
-            Window.InsetsController?.SetSystemBarsAppearance(
-                0,
-                (int)(WindowInsetsControllerAppearance.LightStatusBars | WindowInsetsControllerAppearance.LightNavigationBars));
-        }
-        if (OperatingSystem.IsAndroidVersionAtLeast(29)) {
-            Window.NavigationBarContrastEnforced = false;
+            }
+            if (OperatingSystem.IsAndroidVersionAtLeast(30)) {
+                IWindowInsetsController ctrl = decor.WindowInsetsController ?? win.InsetsController;
+                ctrl?.SetSystemBarsAppearance(
+                    0,
+                    (int)(WindowInsetsControllerAppearance.LightStatusBars | WindowInsetsControllerAppearance.LightNavigationBars));
+            }
+            if (OperatingSystem.IsAndroidVersionAtLeast(29)) {
+                win.NavigationBarContrastEnforced = false;
+            }
+        } catch (Exception ex) {
+            OmniLogger.Warn("UI", $"ConfigureEdgeToEdge skipped safely: {ex.Message}");
         }
     }
 
@@ -195,6 +240,10 @@ public sealed partial class MainActivity : Activity {
 
     void HandleBackNavigation() {
         if (OneUiModalDialog.DismissAllActiveDialogs() > 0) {
+            return;
+        }
+        if (isQuadVisible) {
+            MinimizeQuadWorkspace();
             return;
         }
         if (activeTabIndex == TabFilesIndex && TryNavigateFilesUp()) {
@@ -215,15 +264,32 @@ public sealed partial class MainActivity : Activity {
     }
 
     void BuildShellUi() {
-        FrameLayout root = new(this);
-        root.SetBackgroundColor(OneUiTheme.BgScreen);
+        FrameLayout activityRoot = new(this);
+        activityRoot.SetBackgroundColor(OneUiTheme.BgScreen);
+
+        // Background-active Quad 2x2 host stays Visibility=Visible inside MainActivity's Window
+        // behind the opaque main shell so Chromium NEVER pauses JS/SSE/sync when returning to Omni.
+        quadOverlayHost = new FrameLayout(this) {
+            Visibility = ViewStates.Visible,
+            DescendantFocusability = DescendantFocusability.BlockDescendants,
+            ImportantForAccessibility = ImportantForAccessibility.NoHideDescendants,
+        };
+        activityRoot.AddView(quadOverlayHost, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+
+        mainShellLayer = new FrameLayout(this) {
+            Clickable = true,
+            Focusable = true,
+            FocusableInTouchMode = true,
+        };
+        mainShellLayer.SetBackgroundColor(OneUiTheme.BgScreen);
 
         backdropView = new OneUiBackdropView(this);
-        root.AddView(backdropView, new FrameLayout.LayoutParams(
+        mainShellLayer.AddView(backdropView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
         contentHost = new FrameLayout(this);
-        root.AddView(contentHost, new FrameLayout.LayoutParams(
+        mainShellLayer.AddView(contentHost, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
         for (int i = 0; i < 4; i++) {
@@ -265,16 +331,118 @@ public sealed partial class MainActivity : Activity {
             RightMargin = Dp(18),
             BottomMargin = Dp(16),
         };
-        root.AddView(bottomDock, dockLp);
+        mainShellLayer.AddView(bottomDock, dockLp);
+        activityRoot.AddView(mainShellLayer, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
-        root.SetOnApplyWindowInsetsListener(new OmniInsetsListener((top, bottom) => {
+        activityRoot.SetOnApplyWindowInsetsListener(new OmniInsetsListener((left, top, right, bottom, imeBottom) => {
+            leftInsetPx = left;
             topInsetPx = top;
+            rightInsetPx = right;
             bottomInsetPx = bottom;
+            imeBottomInsetPx = imeBottom;
             ApplySafeAreaInsets();
         }));
 
-        SetContentView(root);
+        SetContentView(activityRoot);
         SelectTab(TabHubIndex);
+    }
+
+    void OpenOrRevealQuadWorkspace() {
+        if (IsFinishing || IsDestroyed || quadOverlayHost == null) {
+            return;
+        }
+        if (quadWorkspace == null || quadWorkspace.IsDisposed) {
+            quadOverlayHost.RemoveAllViews();
+            quadWorkspace = new QuadWorkspaceController(
+                this,
+                store,
+                onMinimizeRequested: MinimizeQuadWorkspace,
+                onCloseRequested: () => CloseQuadWorkspace(showToast: true, updateUi: true));
+            quadOverlayHost.AddView(quadWorkspace.RootView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+            quadWorkspace.ApplyInsets(leftInsetPx, topInsetPx, rightInsetPx, Math.Max(bottomInsetPx, imeBottomInsetPx));
+        }
+
+        isQuadVisible = true;
+        quadOverlayHost.DescendantFocusability = DescendantFocusability.AfterDescendants;
+        quadOverlayHost.ImportantForAccessibility = ImportantForAccessibility.Auto;
+        quadOverlayHost.BringToFront();
+        quadOverlayHost.RequestLayout();
+        quadWorkspace.OnRevealed();
+        RefreshQuadHubButtonState();
+    }
+
+    void MinimizeQuadWorkspace() {
+        if (IsFinishing || IsDestroyed) {
+            return;
+        }
+        isQuadVisible = false;
+        HideSoftKeyboard();
+        if (quadOverlayHost != null) {
+            quadOverlayHost.ClearFocus();
+            quadOverlayHost.DescendantFocusability = DescendantFocusability.BlockDescendants;
+            quadOverlayHost.ImportantForAccessibility = ImportantForAccessibility.NoHideDescendants;
+        }
+        if (mainShellLayer != null) {
+            mainShellLayer.BringToFront();
+            mainShellLayer.RequestFocus();
+            mainShellLayer.RequestLayout();
+        }
+        quadWorkspace?.OnMinimized();
+        RefreshQuadHubButtonState();
+        bottomDock?.Post(() => {
+            if (!IsFinishing && !IsDestroyed) {
+                bottomDock?.RefreshBlur(force: true);
+            }
+        });
+        ShowToast(S["QuadMinimizedBgToast"]);
+    }
+
+    void CloseQuadWorkspace(bool showToast = true, bool updateUi = true) {
+        isQuadVisible = false;
+        if (updateUi) {
+            HideSoftKeyboard();
+        }
+        QuadWorkspaceController active = quadWorkspace;
+        quadWorkspace = null;
+        if (active != null) {
+            try {
+                active.Dispose();
+            } catch {
+                // Best effort teardown
+            }
+        }
+        if (quadOverlayHost != null) {
+            quadOverlayHost.RemoveAllViews();
+            quadOverlayHost.DescendantFocusability = DescendantFocusability.BlockDescendants;
+            quadOverlayHost.ImportantForAccessibility = ImportantForAccessibility.NoHideDescendants;
+        }
+        if (updateUi && !IsFinishing && !IsDestroyed) {
+            mainShellLayer?.BringToFront();
+            RefreshQuadHubButtonState();
+            bottomDock?.Post(() => {
+                if (!IsFinishing && !IsDestroyed) {
+                    bottomDock?.RefreshBlur(force: true);
+                }
+            });
+            if (showToast && active != null) {
+                ShowToast(S["QuadTabsClosedToast"]);
+            }
+        }
+    }
+
+    void HideSoftKeyboard() {
+        try {
+            if (GetSystemService(InputMethodService) is Android.Views.InputMethods.InputMethodManager imm) {
+                View focus = CurrentFocus ?? Window?.DecorView;
+                if (focus?.WindowToken != null) {
+                    imm.HideSoftInputFromWindow(focus.WindowToken, Android.Views.InputMethods.HideSoftInputFlags.None);
+                }
+            }
+        } catch {
+            // Best effort
+        }
     }
 
     OneUiFrostedCapsuleView BuildFloatingBottomDock() {
@@ -353,6 +521,7 @@ public sealed partial class MainActivity : Activity {
             lp.BottomMargin = dockMargin;
             bottomDock.LayoutParameters = lp;
         }
+        quadWorkspace?.ApplyInsets(leftInsetPx, topInsetPx, rightInsetPx, Math.Max(bottomInsetPx, imeBottomInsetPx));
     }
 
     void SelectTab(int index) {
@@ -424,6 +593,7 @@ public sealed partial class MainActivity : Activity {
         if (IsFinishing || IsDestroyed) {
             return;
         }
+        RefreshQuadHubButtonState();
         RefreshBridgeTabState(probeDebian: probeDebian);
         RefreshSettingsTabState();
     }
@@ -732,21 +902,30 @@ public sealed partial class MainActivity : Activity {
         RunOnUiThread(() => Android.Widget.Toast.MakeText(this, message, ToastLength.Short)?.Show());
     }
 
-    sealed class OmniInsetsListener(Action<int, int> onInsets) : Java.Lang.Object, View.IOnApplyWindowInsetsListener {
+    sealed class OmniInsetsListener(Action<int, int, int, int, int> onInsets) : Java.Lang.Object, View.IOnApplyWindowInsetsListener {
         public WindowInsets OnApplyWindowInsets(View v, WindowInsets insets) {
+            int left = 0;
             int top = 0;
+            int right = 0;
             int bottom = 0;
+            int imeBottom = 0;
             if (OperatingSystem.IsAndroidVersionAtLeast(30)) {
                 Insets bars = insets.GetInsets(WindowInsets.Type.SystemBars() | WindowInsets.Type.DisplayCutout());
+                Insets ime = insets.GetInsets(WindowInsets.Type.Ime());
+                left = bars.Left;
                 top = bars.Top;
+                right = bars.Right;
                 bottom = bars.Bottom;
+                imeBottom = ime.Bottom;
             } else {
 #pragma warning disable CA1422
+                left = insets.SystemWindowInsetLeft;
                 top = insets.SystemWindowInsetTop;
+                right = insets.SystemWindowInsetRight;
                 bottom = insets.SystemWindowInsetBottom;
 #pragma warning restore CA1422
             }
-            onInsets(top, bottom);
+            onInsets(left, top, right, bottom, imeBottom);
             return insets;
         }
     }

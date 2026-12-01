@@ -28,7 +28,25 @@ public sealed class OmniAgentForegroundService : Service {
     const string ChannelId = "omni_agent_foreground";
     const string ActionStop = "hu.sbence.cavern.omniagent.ACTION_STOP";
 
-    const string AgentVersion = "2.2.0";
+    const string DefaultAgentVersion = "2.3.25";
+
+    static string ResolveAgentVersion(Context context) {
+        try {
+            if (context?.PackageManager != null && !string.IsNullOrEmpty(context.PackageName)) {
+                Android.Content.PM.PackageInfo info = OperatingSystem.IsAndroidVersionAtLeast(33)
+                    ? context.PackageManager.GetPackageInfo(context.PackageName, Android.Content.PM.PackageManager.PackageInfoFlags.Of(0))
+#pragma warning disable CA1422
+                    : context.PackageManager.GetPackageInfo(context.PackageName, 0);
+#pragma warning restore CA1422
+                if (!string.IsNullOrWhiteSpace(info?.VersionName)) {
+                    return info.VersionName;
+                }
+            }
+        } catch {
+            // Fallback to compile-time default
+        }
+        return DefaultAgentVersion;
+    }
 
     public sealed class OmniAgentBinder : Binder {
         public OmniAgentForegroundService Service { get; }
@@ -240,7 +258,7 @@ public sealed class OmniAgentForegroundService : Service {
             cts?.Dispose();
             cts = new CancellationTokenSource();
             CancellationToken token = cts.Token;
-            OmniSettingsStore.AppendActivity("AGENT", $"Bridge v{AgentVersion} started (fgs={isForegroundService}, channel=android).");
+            OmniSettingsStore.AppendActivity("AGENT", $"Bridge v{ResolveAgentVersion(this)} started (fgs={isForegroundService}, channel=android).");
             _ = Task.Run(async () => {
                 try {
                     await RunBridgeLoopAsync(this, token).ConfigureAwait(false);
@@ -473,7 +491,7 @@ public sealed class OmniAgentForegroundService : Service {
         bool battUnrestricted = IsBatteryUnrestricted(context);
         using HttpRequestMessage req = CreateAgentReq(HttpMethod.Post, $"{baseUrl}/v1/agent/heartbeat", devHash, agentKey);
         object payload = new {
-            agentVersion = AgentVersion,
+            agentVersion = ResolveAgentVersion(context),
             hostEnv = "android-companion",
             device = $"{Build.Manufacturer} {Build.Model}".Trim(),
             securityMode = store.SecurityMode,
@@ -631,7 +649,7 @@ public sealed class OmniAgentForegroundService : Service {
                     return new {
                         ok = true,
                         cmd,
-                        agentVersion = AgentVersion,
+                        agentVersion = ResolveAgentVersion(context),
                         channel = "android",
                         securityMode = store.SecurityMode,
                         device = $"{Build.Manufacturer} {Build.Model}".Trim(),

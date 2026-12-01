@@ -18,6 +18,8 @@ public sealed partial class MainActivity {
     TextView hubStatsTv;
     TextView hubFetchedAtTv;
     Button hubRefreshBtn;
+    Button hubOpenQuadBtn;
+    Button hubCloseQuadBtn;
     LinearLayout hubReposContainer;
     LinearLayout hubSyncContainer;
     TriadHubSnapshot lastHubSnapshot;
@@ -135,11 +137,16 @@ public sealed partial class MainActivity {
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
 
         LinearLayout row3 = MakeHRow();
-        Button openQuadBtn = MakeActionPill(S["HubOpenQuadAiStudioBtn"], primary: true);
-        openQuadBtn.Click += (_, _) => StartActivity(new Intent(this, typeof(QuadAiStudioActivity)));
+        hubOpenQuadBtn = MakeActionPill(S["HubOpenQuadAiStudioBtn"], primary: true);
+        hubOpenQuadBtn.Click += (_, _) => OpenOrRevealQuadWorkspace();
+        hubCloseQuadBtn = MakeActionPill("✕", primary: false, customFill: Color.ParseColor("#2B161C"), customText: Color.ParseColor("#FCA5A5"));
+        hubCloseQuadBtn.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        hubCloseQuadBtn.Visibility = ViewStates.Gone;
+        hubCloseQuadBtn.Click += (_, _) => CloseQuadWorkspace(showToast: true, updateUi: true);
         Button openCavBtn = MakeActionPill(S["HubOpenCavernizeBtn"], primary: false);
         openCavBtn.Click += (_, _) => OpenCavernizeApp();
-        row3.AddView(openQuadBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(8) });
+        row3.AddView(hubOpenQuadBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(6) });
+        row3.AddView(hubCloseQuadBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { RightMargin = Dp(6) });
         row3.AddView(openCavBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
         actionsCard.AddView(row3, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
@@ -409,6 +416,21 @@ public sealed partial class MainActivity {
             RunOnUiThread(() => InstallDownloadedApkWithPermissionCheck(apkPath));
         } finally {
             RunOnUiThread(() => btn.Enabled = true);
+        }
+    }
+
+    void RefreshQuadHubButtonState() {
+        if (hubOpenQuadBtn == null) {
+            return;
+        }
+        bool activeBg = quadWorkspace != null && !quadWorkspace.IsDisposed;
+        hubOpenQuadBtn.Text = activeBg ? S["HubQuadActiveResumeBtn"] : S["HubOpenQuadAiStudioBtn"];
+        Color fill = activeBg ? Color.ParseColor("#0F766E") : OneUiTheme.Primary;
+        Color stroke = activeBg ? Color.ParseColor("#2DD4BF") : OneUiTheme.WithAlpha(Color.White, 48);
+        hubOpenQuadBtn.Background = OneUiTheme.CreateRippleRoundedDrawable(this, fill, OneUiTheme.EffectiveButtonCornerDp, stroke, 1f);
+        hubOpenQuadBtn.SetTextColor(Color.White);
+        if (hubCloseQuadBtn != null) {
+            hubCloseQuadBtn.Visibility = activeBg ? ViewStates.Visible : ViewStates.Gone;
         }
     }
 

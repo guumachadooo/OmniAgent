@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
 
     <ApplicationId>hu.sbence.cavern.omniagent</ApplicationId>
-    <ApplicationVersion>24</ApplicationVersion>
+    <ApplicationVersion>25</ApplicationVersion>
     <ApplicationDisplayVersion>2.3.0</ApplicationDisplayVersion>
     <ApplicationTitle>OmniAgent</ApplicationTitle>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
