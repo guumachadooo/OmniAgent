@@ -97,13 +97,35 @@ def deterministic_traj_uuid(conv_id: str) -> str:
     return str(uuid.uuid5(AISTUDIO_UUID_NAMESPACE, f"cavern-aistudio-traj:{conv_id}"))
 
 
+def is_gallery_stub_conv_id(conv_id: str) -> bool:
+    clean = str(conv_id or "").strip().lower()
+    if not clean:
+        return True
+    if clean in ("ais_unknown", "ais_home", "ais_path_home", "ais_path_apps", "ais_path_prompts", "ais_path_app", "ais_path_library"):
+        return True
+    if clean.startswith("ais_path_u_") and (
+        clean.endswith("_apps") or clean.endswith("_prompts") or clean.endswith("_app") or clean.endswith("_library")
+    ):
+        # e.g. ais_path_u_2_apps or ais_path_u_3_apps (without an applet UUID suffix)
+        parts = clean.split("_")
+        if len(parts) == 5 and parts[2] == "u" and parts[3].isdigit():
+            return True
+    return False
+
+
 def format_aistudio_title(raw_title: str, conv_id: str) -> str:
     base = str(raw_title or "").strip()
     base = base.replace("\r", " ").replace("\n", " ").strip()
     if base.startswith(TITLE_PREFIX):
         base = base[len(TITLE_PREFIX):].strip()
-    if not base or base.lower() in ("google ai studio", "ai studio", "ai studio chat"):
-        base = f"Chat {conv_id}"
+    for suffix in (" | Google AI Studio", " - Google AI Studio"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)].strip()
+    if not base or base.lower() in ("google ai studio", "ai studio", "ai studio chat", "build"):
+        short_id = conv_id
+        if short_id.startswith("ais_path_u_") and "_apps_" in short_id:
+            short_id = "ais_" + short_id.split("_apps_", 1)[1]
+        base = f"Chat {short_id}"
     return (TITLE_PREFIX + base)[:140]
 
 
@@ -344,10 +366,13 @@ def build_resume_chat_tail(
     admin_key: str = "",
 ) -> str:
     """Build compact <=1024 B chat tail summary for `flight_recorder.py resume`."""
-    listed = list_remote_conversations(relay_url, pair_secret_hex, limit=1, admin_key=admin_key)
+    listed = list_remote_conversations(relay_url, pair_secret_hex, limit=6, admin_key=admin_key)
     if not listed.get("ok") or not listed.get("conversations"):
         return ""
-    latest = listed["conversations"][0]
+    valid_convs = [c for c in listed["conversations"] if not is_gallery_stub_conv_id(str(c.get("convId") or ""))]
+    if not valid_convs:
+        return ""
+    latest = valid_convs[0]
     cid = latest["convId"]
     pulled = pull_remote_conversation(relay_url, pair_secret_hex, cid, limit=6, admin_key=admin_key)
     if not pulled.get("ok") or not pulled.get("events"):
@@ -747,6 +772,49 @@ def sync_conversation_to_antigravity(
     return result
 
 
+def _try_forward_sync_to_termux_proot(
+    relay_url: str,
+    pair_secret_hex: str,
+    *,
+    limit: int = 20,
+    admin_key: str = "",
+) -> dict[str, Any]:
+    """Forward `transcript sync --local-only` to S25U Termux Debian PRoot when local SQLite DB is absent."""
+    try:
+        import omni_agent_client as oac
+
+        cmd = (
+            f"python3 -B .agents/agent/antigravity_chat_sync.py sync "
+            f"--antigravity-dir /root/.gemini/antigravity --limit {int(limit)}"
+        )
+        res = oac.send_agent_command(
+            relay_url,
+            pair_secret_hex,
+            "shell_exec",
+            {
+                "command": cmd,
+                "debian": True,
+                "cwd": "/root/.gemini/antigravity/scratch/Cavern",
+                "timeoutSec": 45,
+            },
+            channel="termux",
+            admin_key=admin_key,
+            timeout_sec=55,
+        )
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error") or "termux_shell_failed"}
+        raw_out = str(res.get("output") or res.get("stdout") or "").strip()
+        start = raw_out.find("{")
+        end = raw_out.rfind("}")
+        if start >= 0 and end > start:
+            parsed = json.loads(raw_out[start : end + 1])
+            if isinstance(parsed, dict):
+                return {"ok": bool(parsed.get("ok")), "termuxResult": parsed}
+        return {"ok": False, "error": "unparseable_termux_output", "raw": raw_out[:300]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def sync_all_from_relay(
     relay_url: str,
     pair_secret_hex: str,
@@ -754,22 +822,61 @@ def sync_all_from_relay(
     *,
     limit: int = 20,
     dry_run: bool = False,
+    local_only: bool = False,
+    prune_stubs: bool = True,
     admin_key: str = "",
 ) -> dict[str, Any]:
     listed = list_remote_conversations(relay_url, pair_secret_hex, limit=limit, admin_key=admin_key)
     if not listed.get("ok"):
         return {"ok": False, "error": listed.get("error"), "synced": []}
     synced: list[dict[str, Any]] = []
+    pruned_stubs: list[str] = []
     for item in listed.get("conversations") or []:
+        cid = str(item.get("convId") or "")
+        if is_gallery_stub_conv_id(cid):
+            if prune_stubs and not dry_run:
+                try:
+                    delete_remote_conversation(relay_url, pair_secret_hex, cid, admin_key=admin_key)
+                    pruned_stubs.append(cid)
+                except Exception:
+                    pass
+            continue
         pulled = pull_remote_conversation(
-            relay_url, pair_secret_hex, item["convId"], limit=500, admin_key=admin_key
+            relay_url, pair_secret_hex, cid, limit=500, admin_key=admin_key
         )
         if not pulled.get("ok"):
-            synced.append({"ok": False, "convId": item["convId"], "error": pulled.get("error")})
+            synced.append({"ok": False, "convId": cid, "error": pulled.get("error")})
             continue
         res = sync_conversation_to_antigravity(pulled, antigravity_dir, dry_run=dry_run)
         synced.append(res)
-    return {"ok": True, "count": len(synced), "synced": synced}
+
+    out: dict[str, Any] = {"ok": True, "count": len(synced), "synced": synced}
+    if pruned_stubs:
+        out["prunedGalleryStubs"] = pruned_stubs
+
+    any_local_sqlite = any(bool(s.get("sqliteSynced")) for s in synced)
+    if synced and not any_local_sqlite and not dry_run and not local_only:
+        remote_res = _try_forward_sync_to_termux_proot(
+            relay_url, pair_secret_hex, limit=limit, admin_key=admin_key
+        )
+        out["remoteTermuxSqlite"] = {
+            "attempted": True,
+            "ok": bool(remote_res.get("ok")),
+            "error": remote_res.get("error"),
+        }
+        t_res = remote_res.get("termuxResult")
+        if isinstance(t_res, dict) and isinstance(t_res.get("synced"), list):
+            by_cid = {str(r.get("convId") or ""): r for r in t_res["synced"] if isinstance(r, dict)}
+            for local_item in synced:
+                r_match = by_cid.get(str(local_item.get("convId") or ""))
+                if r_match and r_match.get("sqliteSynced"):
+                    local_item["sqliteSynced"] = True
+                    local_item["sqliteHost"] = "antigravity-termux"
+                    local_item["integrityOk"] = r_match.get("integrityOk")
+                    local_item["convDbPath"] = r_match.get("convDbPath")
+                    local_item["annotationPath"] = r_match.get("annotationPath")
+                    local_item.pop("sqliteNotice", None)
+    return out
 
 
 # ==================== CLI ====================
@@ -810,6 +917,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--antigravity-dir", default="~/.gemini/antigravity")
     p_sync.add_argument("--limit", type=int, default=20)
     p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--local-only", action="store_true", help="Do not forward SQLite sync to remote Termux PRoot")
     p_del = sub.add_parser("delete", help="Delete a remote conversation (or --all)")
     p_del.add_argument("conv_id", nargs="?", default="")
     p_del.add_argument("--all", action="store_true")
@@ -867,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.antigravity_dir),
             limit=args.limit,
             dry_run=bool(args.dry_run),
+            local_only=bool(args.local_only),
             admin_key=admin,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))

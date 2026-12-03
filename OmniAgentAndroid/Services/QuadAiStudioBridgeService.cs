@@ -69,7 +69,7 @@ public sealed class QuadAiStudioBridgeService : IDisposable {
         try {
             Android.Content.Context ctx = Android.App.Application.Context;
             if (ctx?.PackageManager != null && !string.IsNullOrEmpty(ctx.PackageName)) {
-                Android.Content.PM.PackageInfo? info = OperatingSystem.IsAndroidVersionAtLeast(33)
+                Android.Content.PM.PackageInfo info = OperatingSystem.IsAndroidVersionAtLeast(33)
                     ? ctx.PackageManager.GetPackageInfo(ctx.PackageName, Android.Content.PM.PackageManager.PackageInfoFlags.Of(0L))
 #pragma warning disable CA1422
                     : ctx.PackageManager.GetPackageInfo(ctx.PackageName, 0);

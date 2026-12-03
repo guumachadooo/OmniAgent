@@ -327,6 +327,41 @@ def sync_plugins_if_changed(state: dict[str, Any]) -> dict[str, Any]:
     return {"status": "synced", "fingerprint": new_fp[:12]}
 
 
+def sync_transcripts_if_available(repo: Path, state: dict[str, Any]) -> dict[str, Any]:
+    sync_script = repo / ".agents" / "agent" / "antigravity_chat_sync.py"
+    ag_dir = Path("/root/.gemini/antigravity")
+    if not sync_script.is_file() or not (ag_dir / "conversation_summaries.db").is_file():
+        return {"status": "skipped"}
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(sync_script),
+                "sync",
+                "--antigravity-dir",
+                str(ag_dir),
+                "--limit",
+                "12",
+                "--local-only",
+            ],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {"status": "failed", "exitCode": proc.returncode}
+        data = json.loads(proc.stdout or "{}")
+        count = int(data.get("count") or 0)
+        state["lastTranscriptSyncUnix"] = int(time.time())
+        state["lastTranscriptSyncCount"] = count
+        return {"status": "synced", "count": count}
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+
+
 def run_once(
     state_file: Path,
     verify_cache: Path,
@@ -339,9 +374,10 @@ def run_once(
     results = [check_and_download_release(item, state, token) for item in WATCHED_REPOS]
     verify_res = run_preverify_if_head_changed(repo, state, verify_cache) if do_verify else {"status": "skipped"}
     sync_res = sync_plugins_if_changed(state) if do_sync_plugins else None
+    tr_res = sync_transcripts_if_available(repo, state)
     state["lastTickUnix"] = int(time.time())
     _save_json(state_file, state)
-    out: dict[str, Any] = {"ok": True, "releases": results, "preVerify": verify_res}
+    out: dict[str, Any] = {"ok": True, "releases": results, "preVerify": verify_res, "transcriptSync": tr_res}
     if sync_res is not None:
         out["pluginSync"] = sync_res
     return out

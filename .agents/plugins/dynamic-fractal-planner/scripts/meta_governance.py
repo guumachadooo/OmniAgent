@@ -107,6 +107,8 @@ GUARD_RULE_TIERS: dict[str, str] = {
     "read_budget_guard": "T2",
     "polling_guard": "T2",
     "terminal_diet_rewrite": "T2",
+    "aistudio_shell_shim_guard": "T0",
+    "auto_postflight_gate": "T0",
 }
 
 _NON_BLOAT_GUARD_ANOMALIES = frozenset({
@@ -284,6 +286,22 @@ def run_t0_mutation_canary(repo: Path | None = None) -> dict[str, Any]:
         ok = (not ev["ok"]) and bool(ev["secret_hits"]) and any("C# 8.0" in f for f in ev["fails"])
         return ok, f"ok={ev['ok']},secrets={len(ev['secret_hits'])},fails={len(ev['fails'])}"
 
+    def _p_aistudio_auto_postflight() -> tuple[bool, str]:
+        import aistudio_shell_shims as shims  # noqa: E402
+        import hookless_compat as hc  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_aistudio_shim_canary")
+        d_sleep = shims.evaluate_shim_command("sleep", ["30"], fake_repo, env={})
+        d_fast = shims.evaluate_shim_command("python3", ["-B", "tests/run_plugin_tests.py"], fake_repo, env={})
+        d_skip = hc.run_auto_gate(fake_repo, mode="build", env={"DFP_SKIP_AUTO_POSTFLIGHT": "1"})
+        ok = (
+            d_sleep.get("decision") == "deny"
+            and d_fast.get("decision") == "allow"
+            and "--fast" in (d_fast.get("argv") or [])
+            and d_skip.get("skipped") is True
+        )
+        return ok, f"sleep={d_sleep.get('decision')},fast={'--fast' in (d_fast.get('argv') or [])},gate_wired={d_skip.get('skipped')}"
+
     _run("T0-SECRETS-TOKEN", _p_secret)
     _run("T0-MERGE-CONFLICT", _p_conflict)
     _run("T0-ENV-KEYFILE", _p_env_keyfile)
@@ -293,6 +311,7 @@ def run_t0_mutation_canary(repo: Path | None = None) -> dict[str, Any]:
     _run("T0-TOKEN-BUDGET-GUARD", _p_token_budget_guard)
     _run("T0-WORKFLOW-AST-GUARD", _p_workflow_ast_guard)
     _run("T0-AISTUDIO-SHIP-GATE", _p_aistudio_ship_gate)
+    _run("T0-AISTUDIO-AUTO-POSTFLIGHT", _p_aistudio_auto_postflight)
 
     caught_n = sum(1 for p in probes if p["caught"])
     total_n = len(probes)

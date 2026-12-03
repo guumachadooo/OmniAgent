@@ -169,9 +169,24 @@ def _default_deprecated_entries(repo: Path) -> list[dict[str, str]]:
         return []
     return [
         {"id": "legacy-live-phone-bridge", "stage": "TOMBSTONE", "path": ".agents/scripts/live_phone_bridge.py", "replacement": "omni_agent.py cavernize-cmd", "owner": "cavern", "expires_ver": "2.22.0"},
-        {"id": "flight-recorder-recover-alias", "stage": "GRACE", "path": "cli:flight_recorder.py recover", "replacement": "flight_recorder.py resume", "owner": "cavern", "expires_ver": "2.28.0"},
-        {"id": "legacy-error-learner-wrapper", "stage": "GRACE", "path": ".agents/scripts/error_learner.py", "replacement": "plan_tool.py learn", "owner": "dfp", "expires_ver": "2.28.0"},
+        {"id": "flight-recorder-recover-alias", "stage": "TOMBSTONE", "path": "cli:flight_recorder.py recover", "replacement": "flight_recorder.py resume", "owner": "cavern", "expires_ver": "2.28.1"},
+        {"id": "legacy-error-learner-wrapper", "stage": "TOMBSTONE", "path": ".agents/scripts/error_learner.py", "replacement": "plan_tool.py learn", "owner": "dfp", "expires_ver": "2.28.1"},
     ]
+
+
+def _merge_dep_entries(existing: list[dict[str, str]], defaults: list[dict[str, str]]) -> list[dict[str, str]]:
+    if not existing:
+        return defaults
+    dmap, rank, merged = {d["id"]: d for d in defaults}, {"WARN": 1, "GRACE": 2, "TOMBSTONE": 3}, []
+    for e in existing:
+        d = dmap.pop(e["id"], None)
+        if d is None:
+            merged.append(e)
+        else:
+            st = d["stage"] if rank.get(d["stage"], 0) >= rank.get(e.get("stage", ""), 0) else e["stage"]
+            exp = d["expires_ver"] if compare_semver(d["expires_ver"], e.get("expires_ver") or "0.0.0") >= 0 else e["expires_ver"]
+            merged.append({**d, "stage": st, "expires_ver": exp})
+    return merged + list(dmap.values())
 
 
 def _audit_deprecated_entries(repo: Path, entries: list[dict[str, str]], cur_ver: str) -> tuple[list[str], list[str]]:
@@ -249,7 +264,7 @@ def render_coherence_hub(repo: Path, *, local_only: bool = True, dep_entries: li
     pver = str(_read_json(pdir / "plugin.json").get("version") or "0.0.0")
     dom, v_checks, h_cov = _read_json(pdir / "scripts" / "domains.json"), _introspect_verify_checks(pdir), _introspect_hooks_coverage(pdir)
     auto_res, hm = check_auto_blocks(repo), _read_json(repo / ".agents" / "host_matrix.json")
-    deps = dep_entries if dep_entries is not None else (parse_deprecated_registry(repo / COHERENCE_HUB_REL) or _default_deprecated_entries(repo))
+    deps = dep_entries if dep_entries is not None else _merge_dep_entries(parse_deprecated_registry(repo / COHERENCE_HUB_REL), _default_deprecated_entries(repo))
     fleet = audit_fleet_parity(repo, local_only=local_only)
 
     lines = [
@@ -389,25 +404,18 @@ def build_cold_audit_prompt(repo: Path) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Zero-Static Ecosystem Coherence & Meta-Governance Engine (DFP v2.22.5).")
+    parser = argparse.ArgumentParser(description="Zero-Static Ecosystem Coherence & Meta-Governance Engine (DFP v2.28.1).")
     parser.add_argument("--workspace", default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_chk = sub.add_parser("check")
-    p_chk.add_argument("--local", action="store_true")
-    p_chk.add_argument("--json", action="store_true")
+    [p_chk.add_argument(fl, action="store_true") for fl in ("--local", "--json")]
     p_sync = sub.add_parser("sync")
-    for fl in ("--docs", "--hub", "--fleet", "--json"):
-        p_sync.add_argument(fl, action="store_true")
-    sub.add_parser("audit").add_argument("--json", action="store_true")
-    sub.add_parser("gov-audit").add_argument("--json", action="store_true")
-    sub.add_parser("canary").add_argument("--json", action="store_true")
+    [p_sync.add_argument(fl, action="store_true") for fl in ("--docs", "--hub", "--fleet", "--json")]
+    [sub.add_parser(sc).add_argument("--json", action="store_true") for sc in ("audit", "gov-audit", "canary", "fleet")]
     p_dep = sub.add_parser("deprecate")
-    for fl in ("--id", "--path", "--replacement", "--owner", "--expires-ver"):
-        p_dep.add_argument(fl, required=True)
+    [p_dep.add_argument(fl, required=True) for fl in ("--id", "--path", "--replacement", "--owner", "--expires-ver")]
     p_dep.add_argument("--stage", required=True, choices=["WARN", "GRACE", "TOMBSTONE"])
-    p_dep.add_argument("--apply", action="store_true")
-    p_dep.add_argument("--json", action="store_true")
-    sub.add_parser("fleet").add_argument("--json", action="store_true")
+    [p_dep.add_argument(fl, action="store_true") for fl in ("--apply", "--json")]
     sub.add_parser("prompt")
 
     args = parser.parse_args(argv)
@@ -416,29 +424,23 @@ def main(argv: list[str] | None = None) -> int:
         res = run_coherence_check(repo, local_only=bool(getattr(args, "local", False)) if args.cmd == "check" else False)
         print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else "\n".join([res["summary"], *(f"  [WARN] {w}" for w in res["warns"]), *(f"  [FAIL] {f}" for f in res["fails"])]))
         return 0 if res["ok"] else 1
-    if args.cmd == "gov-audit":
-        import meta_governance  # noqa: E402
-        res = meta_governance.run_gov_audit(repo)
-        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else "\n".join([res["summary"], *(f"  [WARN] {w}" for w in res["warns"]), *(f"  [FAIL] {f}" for f in res["fails"])]))
-        return 0 if res["ok"] else 1
-    if args.cmd == "canary":
-        import meta_governance  # noqa: E402
-        res = meta_governance.run_t0_mutation_canary(repo)
-        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else f"T0_CANARY|{'OK' if res['ok'] else 'FAIL'}|{res['caught']}/{res['total']}|kill_rate={res['kill_rate']:.2f}|ms={res['elapsed_ms']}")
+    if args.cmd in ("gov-audit", "canary"):
+        import meta_governance as _mg  # noqa: E402
+        res = _mg.run_gov_audit(repo) if args.cmd == "gov-audit" else _mg.run_t0_mutation_canary(repo)
+        msg = "\n".join([res["summary"], *(f"  [WARN] {w}" for w in res["warns"]), *(f"  [FAIL] {f}" for f in res["fails"])]) if args.cmd == "gov-audit" else f"T0_CANARY|{'OK' if res['ok'] else 'FAIL'}|{res['caught']}/{res['total']}|kill_rate={res['kill_rate']:.2f}|ms={res['elapsed_ms']}"
+        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else msg)
         return 0 if res["ok"] else 1
     if args.cmd == "sync":
         res = sync_coherence(repo, docs=(args.docs or not args.hub), hub=(args.hub or not args.docs), local_only=(not args.fleet))
         print(json.dumps(res, indent=2) if args.json else f"COHERENCE_SYNC|touched={','.join(res['touched']) or 'none'}")
-        return 0
-    if args.cmd == "deprecate":
+    elif args.cmd == "deprecate":
         res = deprecate_surface(repo, dep_id=args.id, stage=args.stage, path=args.path, replacement=args.replacement, owner=args.owner, expires_ver=args.expires_ver, apply=bool(args.apply))
         print(json.dumps(res, indent=2) if args.json else f"DEP_UPDATED|{res['entry']['id']}|{res['entry']['stage']}|applied={res['applied']}")
-        return 0
-    if args.cmd == "fleet":
+    elif args.cmd == "fleet":
         res = audit_fleet_parity(repo, local_only=False)
         print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else "\n".join([f"COHERENCE_FLEET|{res['status']}", *(f"  [WARN] {w}" for w in res["warns"]), *(f"  [FAIL] {f}" for f in res["fails"])]))
         return 0 if not res["fails"] else 1
-    if args.cmd == "prompt":
+    elif args.cmd == "prompt":
         print(build_cold_audit_prompt(repo))
     return 0
 

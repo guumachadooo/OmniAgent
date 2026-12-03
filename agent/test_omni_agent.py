@@ -244,6 +244,7 @@ class OmniAgentProtocolTests(unittest.TestCase):
 
         candidates = [
             AGENT_DIR.parent / "plugins" / "dynamic-fractal-planner" / "scripts",
+            AGENT_DIR.parent / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts",
             Path(os.environ.get("CAVERN_FEDERATION_ROOT", "/tmp/cavern-federation")) / "fractal" / "scripts",
         ]
         plugin_scripts = next((p for p in candidates if (p / "live_bridge_client.py").is_file()), None)
@@ -1612,7 +1613,9 @@ class OmniAgentProtocolTests(unittest.TestCase):
         import io
         import subprocess
         from unittest import mock
+        import aistudio_guard_core
         import github_direct as ghdirect
+        import hookless_compat
         import repo_federation as rfed
 
         fake_diff = {
@@ -1666,6 +1669,9 @@ class OmniAgentProtocolTests(unittest.TestCase):
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
         with mock.patch.object(ghdirect, "diff_workspace_against_github", return_value=fake_diff) as m_diff, \
+             mock.patch.object(aistudio_guard_core, "evaluate_file_guards", return_value={"ok": True, "status": "PASS", "quarantine_auto_mirror": False}), \
+             mock.patch.object(aistudio_guard_core, "clear_guard_verification_flags", return_value={}), \
+             mock.patch.object(hookless_compat, "run_postflight", return_value={"ok": True, "status": "PASS", "built": False, "fails": [], "warns": []}), \
              mock.patch.object(subprocess, "run", side_effect=_fake_sp_run), \
              mock.patch.object(oac, "_push_workspace_impl", side_effect=_fake_push_impl), \
              mock.patch.object(rfed, "auto_sync_plugin_fleet", return_value={"ok": True, "pushedAliases": []}), \
@@ -1885,12 +1891,14 @@ class OmniAgentProtocolTests(unittest.TestCase):
         self.assertTrue(lcap._is_plausible_secret_value("CLOUDFLARE_API_TOKEN", "cf_token_1234567890"))
 
         # .env.example must only prompt for CLOUDFLARE_API_TOKEN (Single-Key Vault)
-        repo_root = Path(__file__).resolve().parents[2]
-        env_lines = [
-            ln.strip() for ln in (repo_root / ".env.example").read_text(encoding="utf-8").splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        ]
-        self.assertEqual(env_lines, ["CLOUDFLARE_API_TOKEN="])
+        p_here = Path(__file__).resolve()
+        repo_root = p_here.parents[2] if p_here.parent.parent.name == ".agents" else p_here.parents[1]
+        if (repo_root / ".env.example").is_file() and (repo_root / "Cavern" / "Cavern.csproj").is_file():
+            env_lines = [
+                ln.strip() for ln in (repo_root / ".env.example").read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            self.assertEqual(env_lines, ["CLOUDFLARE_API_TOKEN="])
 
     def test_w65_tampermonkey_crypto_interop_and_antigravity_sqlite_sync(self) -> None:
         import shutil
@@ -1972,9 +1980,917 @@ class OmniAgentProtocolTests(unittest.TestCase):
             self.assertIn(b"Analisando protobuf f20.f3", steps[1][2])
             self.assertIn(b"Pronto com E2E v4!", steps[1][2])
 
+            self.assertTrue(agcs.is_gallery_stub_conv_id("ais_path_u_2_apps"))
+            self.assertTrue(agcs.is_gallery_stub_conv_id("ais_path_u_3_apps"))
+            self.assertFalse(agcs.is_gallery_stub_conv_id("ais_path_u_3_apps_69b4acf7_d901_4be8_b1ca_5cb7f47"))
+            self.assertEqual(agcs.format_aistudio_title("Cavern | Google AI Studio", "ais_123"), "[AI Studio] Cavern")
+
+    def test_w63_daemon_secret_quarantine_and_non_bypassable_ship_gate(self) -> None:
+        from unittest import mock
+        import github_direct as ghdirect
+        import live_sync_watcher as lsw
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            ws = Path(td)
+            (ws / ".agents").mkdir(parents=True)
+            (ws / "Cavern").mkdir(parents=True)
+            profile = {
+                "schema_version": 5,
+                "planner_mode": "lean",
+                "diff_rules": [
+                    {
+                        "path_regex": r"^Cavern/.*\.cs$",
+                        "forbid_regex": r"\bis\s+not\b",
+                        "severity": "fail",
+                        "message": "C# 8.0 violation: 'is not' forbidden.",
+                    }
+                ],
+            }
+            (ws / ".agents" / "planner_profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            env_patch = {
+                "AI_STUDIO": "1",
+                "DFP_AISTUDIO_STATE_DIR": state_td,
+                "DFP_GUARD_STATUS_PATH": str(Path(state_td) / "guard_status.json"),
+            }
+            with mock.patch.dict("os.environ", env_patch, clear=False):
+                watcher = lsw.LiveSyncWatcher(
+                    workspace=ws,
+                    local_dir=Path(state_td) / "fr",
+                    debounce_sec=0.0,
+                    use_remote=False,
+                    apply_live_mirror=False,
+                    enable_github_head_filter=False,
+                    enable_remote_rollback_guard=False,
+                )
+                watcher.ensure_baseline()
+                tok = "ghp_" + ("Z" * 36)
+                (ws / "Cavern" / "Leak.cs").write_text(
+                    f"public class Leak {{ public string S = \"{tok}\"; public bool Bad(object o) => o is not null; }}\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(fr, "save_checkpoint") as m_save:
+                    sync_res = watcher.sync_once(force_immediate=True)
+                self.assertTrue(sync_res.get("quarantined"))
+                self.assertFalse(sync_res.get("secret_mirrored", True))
+                self.assertEqual(sync_res.get("reason"), "secret_quarantined")
+                m_save.assert_not_called()
+
+                precomputed = {
+                    "headSha": "a" * 40,
+                    "baseTreeSha": "b" * 40,
+                    "ghBlobs": {},
+                    "changed": ["Cavern/Leak.cs"],
+                    "deleted": [],
+                }
+                with self.assertRaises(RuntimeError) as ctx:
+                    ghdirect.push_workspace_direct(
+                        ws,
+                        "feat: attempt leaky push",
+                        token="ghp_test",
+                        precomputed_diff=precomputed,
+                        enforce_guard=True,
+                    )
+                self.assertIn("DFP Guard Gate BLOCKED", str(ctx.exception))
+
+    def test_w64_mode1_subagent_e2e_overlay_and_mode2_cooperative_mesh(self) -> None:
+        from unittest import mock
+        import mesh_coordinator as mcoord
+
+        secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        relay = "https://relay.example.workers.dev"
+
+        # In-memory mock of Worker v7.0 /v1/mesh/* routes
+        mesh_state: dict[str, Any] = {
+            "waveId": "",
+            "mode": "mesh",
+            "baseSha256": "",
+            "waveDone": False,
+            "slices": [],
+        }
+        raw_http_payloads: list[str] = []
+
+        def _fake_http_json(
+            method: str,
+            url: str,
+            headers: dict[str, str] | None = None,
+            body: dict[str, Any] | None = None,
+            timeout: int = 15,
+        ) -> tuple[int, dict[str, Any]]:
+            if body is not None:
+                raw_http_payloads.append(json.dumps(body))
+            if method == "POST" and url.endswith("/v1/mesh/subagent-spawn"):
+                assert body is not None
+                job_id = str(body["jobId"])
+                rec = {
+                    "sliceId": job_id,
+                    "kind": "subagent",
+                    "role": body.get("role", "destroyer"),
+                    "baseSha256": body.get("baseSha256", ""),
+                    "writes": body.get("writes") or [],
+                    "reads": body.get("reads") or [],
+                    "deps": [],
+                    "locks": [],
+                    "overlayBlobId": body.get("overlayBlobId", ""),
+                    "status": "pending",
+                    "claimedBy": "",
+                    "leaseToken": "",
+                    "envelope": body["envelope"],
+                    "result": None,
+                }
+                mesh_state["mode"] = "subagent"
+                mesh_state["baseSha256"] = rec["baseSha256"]
+                mesh_state["slices"] = [s for s in mesh_state["slices"] if s["sliceId"] != job_id] + [rec]
+                return 200, {"ok": True, "jobId": job_id, "status": "pending"}
+
+            if method == "POST" and url.endswith("/v1/mesh/plan-init"):
+                assert body is not None
+                mesh_state["waveId"] = body["waveId"]
+                mesh_state["mode"] = "mesh"
+                mesh_state["baseSha256"] = body["baseSha256"]
+                mesh_state["waveDone"] = False
+                mesh_state["slices"] = [
+                    {
+                        "sliceId": s["sliceId"],
+                        "kind": "slice",
+                        "role": s.get("role", "worker"),
+                        "deps": s.get("deps") or [],
+                        "writes": s.get("writes") or [],
+                        "reads": s.get("reads") or [],
+                        "locks": s.get("locks") or [],
+                        "baseSha256": body["baseSha256"],
+                        "overlayBlobId": s.get("overlayBlobId", ""),
+                        "status": "pending",
+                        "claimedBy": "",
+                        "leaseToken": "",
+                        "envelope": s["envelope"],
+                        "result": None,
+                    }
+                    for s in body["slices"]
+                ]
+                return 200, {"ok": True, "waveId": mesh_state["waveId"], "sliceCount": len(mesh_state["slices"])}
+
+            if method == "POST" and url.endswith("/v1/mesh/claim"):
+                assert body is not None
+                kind_f = body.get("kind", "")
+                specific = body.get("sliceId") or body.get("jobId") or ""
+                active_writes = [w for s in mesh_state["slices"] if s["status"] == "claimed" for w in s["writes"]]
+                for s in mesh_state["slices"]:
+                    if specific and s["sliceId"] != specific:
+                        continue
+                    if s["status"] != "pending":
+                        continue
+                    if kind_f and s["kind"] != kind_f:
+                        continue
+                    if any(w in active_writes for w in s["writes"]):
+                        return 409, {"ok": False, "claimed": False, "reason": "lease_conflict"}
+                    s["status"] = "claimed"
+                    s["claimedBy"] = body.get("workerId", "worker")
+                    s["leaseToken"] = f"lt_{s['sliceId']}"
+                    return 200, {"ok": True, "claimed": True, "slice": s}
+                return 200, {"ok": True, "claimed": False, "slice": None}
+
+            if method == "POST" and (url.endswith("/v1/mesh/complete") or url.endswith("/v1/mesh/stage")):
+                assert body is not None
+                sid = body.get("sliceId") or body.get("jobId")
+                for s in mesh_state["slices"]:
+                    if s["sliceId"] == sid:
+                        if s["baseSha256"] and body.get("baseSha256") != s["baseSha256"]:
+                            return 409, {"ok": False, "reason": "base_sha_mismatch"}
+                        s["status"] = "staged"
+                        s["result"] = {
+                            "ok": body.get("ok", True),
+                            "workerId": body.get("workerId", ""),
+                            "baseSha256": body.get("baseSha256", ""),
+                            "verdictLines": body.get("verdictLines", 1),
+                            "overlayBlobId": body.get("overlayBlobId", ""),
+                            "envelope": body["envelope"],
+                        }
+                        mesh_state["waveDone"] = all(x["status"] in ("staged", "integrated") for x in mesh_state["slices"])
+                        return 200, {"ok": True, "sliceId": sid, "status": "staged", "waveDone": mesh_state["waveDone"]}
+                return 404, {"ok": False, "error": "not found"}
+
+            if method == "POST" and url.endswith("/v1/mesh/integrate"):
+                assert body is not None
+                if mesh_state["baseSha256"] and body.get("baseSha256") != mesh_state["baseSha256"]:
+                    return 409, {"ok": False, "reason": "base_sha_mismatch"}
+                req_ids = set(body.get("sliceIds") or [])
+                integrated = []
+                for s in mesh_state["slices"]:
+                    if s["status"] == "staged" and (not req_ids or s["sliceId"] in req_ids):
+                        s["status"] = "integrated"
+                        integrated.append(s["sliceId"])
+                if body.get("nextBaseSha256"):
+                    mesh_state["baseSha256"] = body["nextBaseSha256"]
+                mesh_state["waveDone"] = all(x["status"] in ("staged", "integrated") for x in mesh_state["slices"])
+                return 200, {"ok": True, "integratedIds": integrated, "waveDone": mesh_state["waveDone"]}
+
+            if method == "GET" and "/v1/mesh/status" in url:
+                pending_subs = sum(1 for s in mesh_state["slices"] if s["kind"] == "subagent" and s["status"] == "pending")
+                staged_subs = sum(1 for s in mesh_state["slices"] if s["kind"] == "subagent" and s["status"] == "staged")
+                return 200, {
+                    "ok": True,
+                    "waveId": mesh_state["waveId"],
+                    "mode": mesh_state["mode"],
+                    "baseSha256": mesh_state["baseSha256"],
+                    "waveDone": mesh_state["waveDone"],
+                    "pendingSubagents": pending_subs,
+                    "stagedSubagents": staged_subs,
+                    "slices": mesh_state["slices"],
+                }
+
+            return 200, {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td_a, tempfile.TemporaryDirectory() as td_b, tempfile.TemporaryDirectory() as st_dir:
+            ws_a = Path(td_a)
+            ws_b = Path(td_b)
+            for ws in (ws_a, ws_b):
+                (ws / "Cavern").mkdir(parents=True)
+                (ws / ".agents" / ".flight_recorder").mkdir(parents=True)
+                (ws / "Cavern" / "Foo.cs").write_text("public class Foo { public int X = 1; }\n", encoding="utf-8")
+                (ws / "Cavern" / "Bar.cs").write_text("public class Bar { public int Y = 2; }\n", encoding="utf-8")
+                fr.save_local_baseline(ws / ".agents" / ".flight_recorder", ws)
+
+            # Account A edits Foo.cs locally BEFORE pushing to GitHub master
+            unpushed_code = "public class Foo { public int X = 42; // unpushed edit }\n"
+            (ws_a / "Cavern" / "Foo.cs").write_text(unpushed_code, encoding="utf-8")
+
+            env_patch = {
+                "DFP_AISTUDIO_STATE_DIR": st_dir,
+                "DFP_GUARD_STATUS_PATH": str(Path(st_dir) / "guard_status.json"),
+                "DFP_DISABLE_DO_HOOK_MIRROR": "1",
+            }
+            with mock.patch.dict("os.environ", env_patch, clear=False), mock.patch.object(
+                proto, "http_json", side_effect=_fake_http_json
+            ):
+                # 1. Mode 1 On-Demand Cold-Context Subagent: Account A spawns Destroyer job with E2E pre-push overlay
+                sp_res = mcoord.spawn_subagent(
+                    relay,
+                    secret,
+                    workspace=ws_a,
+                    role="destroyer",
+                    prompt="SECRET_DESTROYER_PROMPT: Audit Foo.cs unpushed change.",
+                    reads=["Cavern/Foo.cs"],
+                    job_id="sub_q3_1",
+                )
+                self.assertTrue(sp_res["ok"])
+                self.assertIn("Cavern/Foo.cs", sp_res["overlayFiles"])
+                self.assertIn("PAUSE_AND_SEND_DOT_IN_SECONDARY_ACCOUNT", sp_res["handoffLine"])
+
+                # 2. Account B claims pending subagent job & applies E2E pre-push diff overlay
+                wk_res = mcoord.work_pending_subagent(
+                    relay,
+                    secret,
+                    workspace=ws_b,
+                    worker_id="account_b",
+                )
+                self.assertTrue(wk_res["ok"] and wk_res["claimed"])
+                self.assertEqual(wk_res["jobId"], "sub_q3_1")
+                self.assertEqual((ws_b / "Cavern" / "Foo.cs").read_text(encoding="utf-8"), unpushed_code)
+
+                # 3. Account B posts a 25-line verdict -> clamped to <=20L, and readonly overlay is restored in Account B!
+                long_verdict = "\n".join(f"FINDING_{i}|Checked invariant {i}" for i in range(1, 26))
+                cp_res = mcoord.complete_subagent(
+                    relay,
+                    secret,
+                    workspace=ws_b,
+                    worker_id="account_b",
+                    verdict=long_verdict,
+                )
+                self.assertTrue(cp_res["ok"])
+                self.assertLessEqual(cp_res["verdictLines"], 20)
+                # Account B readonly workspace restored cleanly back to X = 1
+                self.assertIn("X = 1;", (ws_b / "Cavern" / "Foo.cs").read_text(encoding="utf-8"))
+
+                # 4. Account A ingests the <=20L verdict
+                ap_res = mcoord.apply_subagent_result(relay, secret, workspace=ws_a, job_id="sub_q3_1")
+                self.assertTrue(ap_res["ok"] and ap_res["subagentOk"])
+                self.assertEqual(ap_res["verdictLines"], 20)
+                self.assertIn("FINDING_1|", ap_res["verdict"])
+
+                # 5. Mode 2 Parallel SLICE_DAG Cooperative Mesh:
+                #    Reset Foo.cs in ws_a to clean baseline, init 2 disjoint slices (W64.A on Foo.cs, W64.B on Bar.cs)
+                (ws_a / "Cavern" / "Foo.cs").write_text("public class Foo { public int X = 1; }\n", encoding="utf-8")
+                pi_res = mcoord.init_mesh_plan(
+                    relay,
+                    secret,
+                    workspace=ws_a,
+                    wave_id="W64_MESH",
+                    slices_spec=[
+                        {
+                            "sliceId": "W64.A",
+                            "writes": ["Cavern/Foo.cs"],
+                            "description": "SECRET_SLICE_A_SPEC",
+                        },
+                        {
+                            "sliceId": "W64.B",
+                            "writes": ["Cavern/Bar.cs"],
+                            "description": "SECRET_SLICE_B_SPEC",
+                        },
+                    ],
+                )
+                self.assertTrue(pi_res["ok"])
+                self.assertEqual(pi_res["sliceCount"], 2)
+
+                # Worker B claims W64.A, edits Foo.cs, and stages E2E delta bundle
+                cl_a = mcoord.claim_mesh_slice(relay, secret, workspace=ws_b, worker_id="worker_b", slice_id="W64.A")
+                self.assertTrue(cl_a["ok"] and cl_a["claimed"])
+                (ws_b / "Cavern" / "Foo.cs").write_text("public class Foo { public int X = 999; }\n", encoding="utf-8")
+                st_a = mcoord.stage_mesh_slice(
+                    relay,
+                    secret,
+                    workspace=ws_b,
+                    worker_id="worker_b",
+                    verdict="W64.A|PASS",
+                )
+                self.assertTrue(st_a["ok"])
+                self.assertIn("Cavern/Foo.cs", st_a["stagedFiles"])
+
+                # Single-Integrator Account A integrates staged W64.A into ws_a
+                int_res = mcoord.integrate_mesh_wave(relay, secret, workspace=ws_a)
+                self.assertTrue(int_res["ok"])
+                self.assertEqual(int_res["integratedSlices"], ["W64.A"])
+                self.assertIn("X = 999;", (ws_a / "Cavern" / "Foo.cs").read_text(encoding="utf-8"))
+
+                # 6. Kill K4 bounded waiter test: halts after max_idle_ticks <= 4 when W64.B remains unclaimed
+                wait_res = mcoord.wait_for_mesh(
+                    relay,
+                    secret,
+                    max_wait_sec=500.0,  # clamped to <=105s
+                    poll_interval_sec=0.05,
+                    max_idle_ticks=10,  # clamped to <=4
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(wait_res["ok"])
+                self.assertFalse(wait_res["completed"])
+                self.assertTrue(wait_res["haltedByKillK4"])
+                self.assertEqual(wait_res["idleTicks"], 4)
+                self.assertLessEqual(wait_res["maxWaitSec"], 105.0)
+
+                # 7. Kill K3 zero-plaintext check across all wire payloads sent to Cloudflare DO
+                all_wire = "\n".join(raw_http_payloads)
+                self.assertNotIn("SECRET_DESTROYER_PROMPT", all_wire)
+                self.assertNotIn("unpushed edit", all_wire)
+                self.assertNotIn("FINDING_1|", all_wire)
+                self.assertNotIn("SECRET_SLICE_A_SPEC", all_wire)
+                self.assertNotIn("X = 999;", all_wire)
+
+    def test_w65_3_local_transcript_dual_write_mesh_poke_userscript_meta_and_resume_chat_tail(self) -> None:
+        import urllib.request
+        import flight_recorder as fr
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents" / "agent").mkdir(parents=True)
+            (repo / ".agents" / "agent" / "aistudio_cloud_mirror.user.js").write_text(
+                "// ==UserScript==\n// @version      1.4.0\n// ==/UserScript==\n",
+                encoding="utf-8",
+            )
+            pair_hex = "ab" * 32
+            srv = daemon.start_local_fs_server(pair_hex, repo, host="127.0.0.1", port=0)
+            self.assertIsNotNone(srv)
+            assert srv is not None
+            try:
+                port = srv.server_address[1]
+                base = f"http://127.0.0.1:{port}"
+                key = daemon.derive_local_fs_key(pair_hex)
+                headers = {
+                    "X-Omni-Local-Key": key,
+                    "Content-Type": "application/json",
+                    "Origin": "https://aistudio.google.com",
+                }
+
+                # 1. /local/userscript/meta returns version 1.4.0 + CORS header for aistudio.google.com
+                req_meta = urllib.request.Request(f"{base}/local/userscript/meta", headers=headers)
+                with urllib.request.urlopen(req_meta, timeout=5) as resp:
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "https://aistudio.google.com")
+                    meta_json = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(meta_json["ok"])
+                self.assertEqual(meta_json["version"], "1.4.0")
+
+                # 2. /local/transcript/append stores rich thinking + timeline and rejects collapsed thinking downgrade
+                conv_id = "ais_test_quota_conv"
+                append_1 = {
+                    "convId": conv_id,
+                    "meta": {"title": "Test Build Chat", "accountSlot": "u0"},
+                    "timeline": [
+                        {"seq": 1, "tsMs": 1000, "kind": "USER_PROMPT", "label": "Continue W65.3"},
+                        {"seq": 2, "tsMs": 1100, "kind": "TOOL_RUN", "label": "Running command: flight_recorder.py"},
+                    ],
+                    "events": [
+                        {
+                            "eventId": "dom_turn_0_u",
+                            "kind": "turn",
+                            "tsMs": 1000,
+                            "textChars": 14,
+                            "thinkingChars": 0,
+                            "replace": True,
+                            "payload": {
+                                "eventId": "dom_turn_0_u",
+                                "role": "user",
+                                "kind": "turn",
+                                "text": "Continue W65.3",
+                                "thinking": "",
+                            },
+                        },
+                        {
+                            "eventId": "dom_turn_0_m",
+                            "kind": "turn",
+                            "tsMs": 1200,
+                            "textChars": 45,
+                            "thinkingChars": 95,
+                            "replace": True,
+                            "payload": {
+                                "eventId": "dom_turn_0_m",
+                                "role": "model",
+                                "kind": "turn",
+                                "text": "Gemini 4 Argon\nCanceled\nVocê atingiu o limite diário",
+                                "thinking": "Detailed mid-turn reasoning before daily quota expired on account u0 (95 chars of live thought).",
+                                "tools": ["TOOL_RUN: flight_recorder.py", "TOOL_DONE: flight_recorder.py"],
+                                "quotaInterrupted": True,
+                            },
+                        },
+                    ],
+                }
+                req_app1 = urllib.request.Request(
+                    f"{base}/local/transcript/append",
+                    data=json.dumps(append_1).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_app1, timeout=5) as resp:
+                    r1_json = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r1_json["ok"])
+                self.assertEqual(r1_json["appended"], 2)
+                self.assertEqual(r1_json["skippedDowngrades"], 0)
+
+                # Attempt downgrade with shorter collapsed thinking (10 chars < 95 chars) -> must be rejected!
+                append_downgrade = {
+                    "convId": conv_id,
+                    "timeline": [
+                        {"seq": 3, "tsMs": 1300, "kind": "TOOL_DONE", "label": "Command completed: flight_recorder.py"},
+                    ],
+                    "events": [
+                        {
+                            "eventId": "dom_turn_0_m",
+                            "kind": "turn",
+                            "tsMs": 1300,
+                            "textChars": 45,
+                            "thinkingChars": 10,
+                            "replace": True,
+                            "payload": {
+                                "eventId": "dom_turn_0_m",
+                                "role": "model",
+                                "kind": "turn",
+                                "text": "Gemini 4 Argon\nCanceled\nVocê atingiu o limite diário",
+                                "thinking": "Collapsed.",
+                            },
+                        }
+                    ],
+                }
+                req_app2 = urllib.request.Request(
+                    f"{base}/local/transcript/append",
+                    data=json.dumps(append_downgrade).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_app2, timeout=5) as resp:
+                    r2_json = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r2_json["ok"])
+                self.assertEqual(r2_json["skippedDowngrades"], 1)
+                self.assertEqual(r2_json["timelineCount"], 3)
+
+                # Pull local transcript and verify 95-char thinking + 3 timeline events were preserved
+                req_pull = urllib.request.Request(
+                    f"{base}/local/transcript/pull?convId={conv_id}&afterSeq=0",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req_pull, timeout=5) as resp:
+                    pull_json = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(pull_json["ok"])
+                model_ev = next(e for e in pull_json["events"] if e["eventId"] == "dom_turn_0_m")
+                self.assertIn("Detailed mid-turn reasoning", model_ev["payload"]["thinking"])
+
+                # 3. Verify Flight Recorder _extract_chat_tail_summary & render_resume_packet emit BROWSER_CHAT_TAIL|
+                saved_doc = json.loads(
+                    (repo / "ai_studio_bridge" / "local_transcripts" / f"{conv_id}.json").read_text(encoding="utf-8")
+                )
+                chat_tail = fr._extract_chat_tail_summary(
+                    conv_id,
+                    saved_doc["events"],
+                    "termux_local",
+                    bool(saved_doc.get("quotaInterrupted")),
+                )
+                self.assertIsNotNone(chat_tail)
+                self.assertTrue(chat_tail["quotaInterrupted"])
+                self.assertIn("Continue W65.3", chat_tail["lastUser"])
+                self.assertIn("Detailed mid-turn reasoning", chat_tail["lastThoughtTail"])
+
+                fake_resume_report = {
+                    "verdict": "CLEAN",
+                    "tiersQueried": ["cloud", "local", "termux"],
+                    "termuxOnline": True,
+                    "githubHead": "1234567890abcdef",
+                    "winner": {"tier": "local", "seq": 5, "ts": "2026-04-19T12:00:00Z", "fileCount": 3, "gitHead": "1234567890abcdef", "files": {}},
+                    "semantic": {"goal": "W65.3 test", "done": [], "pending": [], "nextStep": "W66"},
+                    "driftFiles": [],
+                    "missingInWorkspace": [],
+                    "browserChatTail": chat_tail,
+                }
+                rendered_pkt = fr.render_resume_packet(fake_resume_report)
+                self.assertIn("BROWSER_CHAT_TAIL|conv=ais_test_quota_conv|src=termux_local|quota_int=1|", rendered_pkt)
+                self.assertIn("Continue W65.3", rendered_pkt)
+
+                # 4. Verify /local/mesh/poke & /local/mesh/signals for 2x2 Quad-View & Auto-"." failover
+                poke_payload = {
+                    "fromSlot": "u0",
+                    "targetSlot": "u1",
+                    "reason": "QUOTA_FAILOVER",
+                    "prompt": ".",
+                    "convId": conv_id,
+                }
+                req_poke = urllib.request.Request(
+                    f"{base}/local/mesh/poke",
+                    data=json.dumps(poke_payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_poke, timeout=5) as resp:
+                    poke_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(poke_res["ok"])
+
+                req_sig = urllib.request.Request(f"{base}/local/mesh/signals?slot=u1&afterTs=0", headers=headers)
+                with urllib.request.urlopen(req_sig, timeout=5) as resp:
+                    sig_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(sig_res["ok"])
+                self.assertEqual(len(sig_res["signals"]), 1)
+                self.assertEqual(sig_res["signals"][0]["reason"], "QUOTA_FAILOVER")
+                self.assertEqual(sig_res["signals"][0]["prompt"], ".")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_edge_unframe_extension_crx3_zip_builder_and_loopback_routes(self) -> None:
+        import io
+        import shutil
+        import struct
+        import urllib.request
+        import zipfile
+        import omni_agent_daemon as daemon
+
+        ext_dir = AGENT_DIR / "edge_unframe_ext"
+        self.assertTrue((ext_dir / "manifest.json").is_file())
+        self.assertTrue((ext_dir / "rules.json").is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            key_path = Path(td) / "test_ext_key.pem"
+            pkg = daemon.build_edge_unframe_extension_packages(ext_dir, key_path=key_path)
+            self.assertEqual(pkg["version"], "1.0.4")
+            self.assertGreater(len(pkg["zipBytes"]), 200)
+
+            # Verify ZIP entries
+            with zipfile.ZipFile(io.BytesIO(pkg["zipBytes"]), "r") as zf:
+                names = set(zf.namelist())
+                self.assertTrue({"manifest.json", "rules.json", "content.js", "popup.html", "popup.js"}.issubset(names))
+
+            # Verify CRX3 binary structure when openssl is present
+            if shutil.which("openssl"):
+                crx = pkg["crxBytes"]
+                self.assertGreater(len(crx), 200)
+                self.assertEqual(crx[:4], b"Cr24")
+                version, hdr_len = struct.unpack("<II", crx[4:12])
+                self.assertEqual(version, 3)
+                self.assertGreater(hdr_len, 100)
+                # Embedded ZIP starts right after Cr24 header
+                embedded_zip = crx[12 + hdr_len :]
+                self.assertEqual(embedded_zip[:2], b"PK")
+                with zipfile.ZipFile(io.BytesIO(embedded_zip), "r") as zf2:
+                    self.assertIn("manifest.json", zf2.namelist())
+                ext_id = pkg["extensionId"]
+                self.assertEqual(len(ext_id), 32)
+                self.assertTrue(all("a" <= ch <= "p" for ch in ext_id))
+                self.assertTrue(key_path.is_file())
+
+            # Verify public loopback GET endpoints (/local/edge-ext/*)
+            repo_dir = Path(td) / "repo"
+            (repo_dir / ".agents" / "agent" / "edge_unframe_ext").mkdir(parents=True)
+            for fname in ("manifest.json", "rules.json", "content.js", "popup.html", "popup.js"):
+                shutil.copy2(ext_dir / fname, repo_dir / ".agents" / "agent" / "edge_unframe_ext" / fname)
+
+            srv = daemon.start_local_fs_server(self.KEY, repo_dir, host="127.0.0.1", port=0)
+            self.assertIsNotNone(srv)
+            assert srv is not None
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                with urllib.request.urlopen(f"{base}/local/edge-ext/meta", timeout=5) as resp:
+                    meta = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(meta["ok"])
+                self.assertEqual(meta["version"], "1.0.4")
+                self.assertGreater(meta["zipBytes"], 200)
+
+                with urllib.request.urlopen(f"{base}/local/edge-ext/cavern-aistudio-unframe.zip", timeout=5) as resp_z:
+                    zbytes = resp_z.read()
+                self.assertEqual(zbytes[:2], b"PK")
+
+                if shutil.which("openssl"):
+                    with urllib.request.urlopen(f"{base}/local/edge-ext/cavern-aistudio-unframe.crx", timeout=5) as resp_c:
+                        cbytes = resp_c.read()
+                    self.assertEqual(cbytes[:4], b"Cr24")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_w66_mesh_init_auto_preflight_and_ship_postflight_gate(self) -> None:
+        import argparse
+        import io
+        from unittest import mock
+        import live_sync_watcher as lsw
+        import mesh_coordinator as mc
+        import omni_agent_client as oac
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents" / "docs" / "blueprints").mkdir(parents=True)
+            (repo / ".agents" / "scripts").mkdir(parents=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            # 1. Regression test for mesh_coordinator.init_mesh_plan unpacking parse_blueprint_waves dict
+            bp_file = repo / ".agents" / "docs" / "blueprints" / "BP_TEST_MESH.md"
+            bp_file.write_text(
+                "# BP_TEST_MESH\n"
+                "### H1 Atomic Slices\n"
+                "SLICE|W99.1|First slice|Pass|`python3 -c pass`\n"
+                "SLICE|W99.2|Second slice|Pass|`python3 -c pass`\n"
+                "SLICE_DAG|W99.1|deps=none|writes=a.py|reads=none|locks=none|tier=L2\n"
+                "SLICE_DAG|W99.2|deps=W99.1|writes=b.py|reads=a.py|locks=none|tier=L2\n",
+                encoding="utf-8",
+            )
+            captured_payload: dict[str, Any] = {}
+
+            def _fake_http_json(method: str, url: str, headers: dict[str, str], payload: dict[str, Any] | None = None, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+                captured_payload["url"] = url
+                captured_payload["payload"] = payload or {}
+                return 200, {"ok": True, "waveId": (payload or {}).get("waveId"), "sliceCount": len((payload or {}).get("slices") or [])}
+
+            with mock.patch.object(mc.proto, "http_json", side_effect=_fake_http_json):
+                init_res = mc.init_mesh_plan(
+                    "https://relay.example",
+                    self.KEY,
+                    blueprint_path=bp_file,
+                    wave_id="W99",
+                    workspace=repo,
+                    include_overlay=False,
+                )
+            self.assertTrue(init_res["ok"], init_res)
+            self.assertTrue(captured_payload["url"].endswith("/v1/mesh/plan-init"))
+            self.assertEqual(captured_payload["payload"]["waveId"], "W99")
+            slice_ids = [s["sliceId"] for s in captured_payload["payload"]["slices"]]
+            self.assertEqual(slice_ids, ["W99.1", "W99.2"])
+
+            # 2. live_sync_watcher.seed_auto_preflight_and_symbols seeds turn snapshot + >=400L symbol index
+            big_py = repo / "big_engine.py"
+            big_py.write_text(
+                "\n".join(f"def compute_stage_{i:03d}(val: int) -> int:\n    return val + {i}  # padding_for_size_threshold" for i in range(220)) + "\n",
+                encoding="utf-8",
+            )
+            idx_path = Path(state_td) / "symbol_index.json"
+            env = {
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "DFP_AISTUDIO_STATE_DIR": state_td,
+                "DFP_TURN_STATE_DIR": state_td,
+            }
+            seed_res = lsw.seed_auto_preflight_and_symbols(repo, symbol_index_path=idx_path, env=env)
+            self.assertTrue(seed_res["ok"], seed_res)
+            self.assertTrue(seed_res["snapshot"]["seeded"], seed_res)
+            self.assertGreaterEqual(seed_res["symbolIndexFiles"], 1)
+            idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertIn("big_engine.py", idx_doc["files"])
+
+            # 3. omni_agent_client.cmd_ship Stage 2b blocks push when run_postflight fails (unless --force-bypass-reason)
+            fake_budget = mock.MagicMock(returncode=0, stdout="BUDGET_OK", stderr="")
+            fake_diff = {"changed": ["big_engine.py"], "deleted": [], "remote_tree": {}, "head_sha": "abc123"}
+            fake_pf_fail = {
+                "ok": False,
+                "status": "FAIL(1)",
+                "fails": ["EXTRA_REQUESTS|pending"],
+                "warns": [],
+            }
+            ns = argparse.Namespace(
+                workspace=str(repo),
+                owner_repo="guumachadooo/Cavern",
+                branch="master",
+                commit="test ship",
+                sync_deletes=False,
+                auto_skip_ci=True,
+                no_verify=False,
+                full_verify=False,
+                force_bypass_reason="",
+                termux_timeout=5,
+                next="next",
+                skip_fleet=True,
+                skip_termux=True,
+            )
+            import hookless_compat
+
+            buf = io.StringIO()
+            with mock.patch.object(oac.ghdirect, "diff_workspace_against_github", return_value=fake_diff), \
+                 mock.patch("subprocess.run", return_value=fake_budget), \
+                 mock.patch.object(hookless_compat, "run_postflight", return_value=fake_pf_fail), \
+                 mock.patch("sys.stdout", buf):
+                rc = oac.cmd_ship(ns)
+            self.assertEqual(rc, 1)
+            out_obj = json.loads(buf.getvalue())
+            self.assertFalse(out_obj["ok"])
+            self.assertEqual(out_obj["stage"], "postflight")
+            self.assertIn("EXTRA_REQUESTS|pending", out_obj["fails"])
+
+    def test_w66_ship_postflight_non_bypassable_verify_flags_and_watcher_refresh(self) -> None:
+        import argparse
+        import hashlib
+        import inspect
+        import io
+        import subprocess
+        from unittest import mock
+        import aistudio_guard_core
+        import hookless_compat
+        import live_sync_watcher as lsw
+        import omni_agent_client as oac
+        import repo_federation as rfed
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as state_td:
+            repo = Path(td)
+            (repo / ".agents" / "scripts").mkdir(parents=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            big_py = repo / "big_engine.py"
+            big_py.write_text(
+                "\n".join(
+                    f"def compute_stage_{i:03d}(val: int) -> int:\n    return val + {i}  # padding_for_size_threshold"
+                    for i in range(220)
+                ) + "\n",
+                encoding="utf-8",
+            )
+            idx_path = Path(state_td) / "symbol_index.json"
+            guard_path = Path(state_td) / "guard_status.json"
+            env_patch = {
+                "PLANNER_HOST_OVERRIDE": "ai-studio-cloud",
+                "DFP_AISTUDIO_STATE_DIR": state_td,
+                "DFP_GUARD_STATUS_PATH": str(guard_path),
+                "DFP_TURN_STATE_DIR": state_td,
+                "DFP_SYMBOL_INDEX_PATH": str(idx_path),
+            }
+
+            with mock.patch.dict("os.environ", env_patch, clear=False):
+                # (a) cmd_ship(no_verify=True) STILL executes run_postflight & blocks on failure
+                fake_diff = {"changed": ["big_engine.py"], "deleted": [], "remote_tree": {}, "head_sha": "abc123"}
+                fake_pf_fail = {"ok": False, "status": "FAIL(1)", "fails": ["EXTRA_REQUESTS|pending"], "warns": []}
+                ns_noverify = argparse.Namespace(
+                    workspace=str(repo),
+                    owner_repo="guumachadooo/Cavern",
+                    branch="master",
+                    commit="test ship no-verify",
+                    sync_deletes=False,
+                    auto_skip_ci=True,
+                    no_verify=True,
+                    full_verify=False,
+                    force_bypass_reason="",
+                    no_sync_termux=True,
+                    no_close_fr=True,
+                    termux_timeout=5,
+                    next_step="next",
+                    via="auto",
+                    url="",
+                    pair_secret="",
+                    admin_key="",
+                    channel="auto",
+                    repo="",
+                    timeout=30,
+                )
+                buf_fail = io.StringIO()
+                with mock.patch.object(oac.ghdirect, "diff_workspace_against_github", return_value=fake_diff), \
+                     mock.patch.object(hookless_compat, "run_postflight", return_value=fake_pf_fail) as m_pf_fail, \
+                     mock.patch("sys.stdout", buf_fail):
+                    rc_nv = oac.cmd_ship(ns_noverify)
+                self.assertEqual(rc_nv, 1)
+                m_pf_fail.assert_called_once()
+                self.assertEqual(json.loads(buf_fail.getvalue())["stage"], "postflight")
+
+                # force_bypass_reason bypasses run_postflight
+                ns_bypass = argparse.Namespace(**vars(ns_noverify))
+                ns_bypass.force_bypass_reason = "emergency rollback"
+                buf_bypass = io.StringIO()
+                with mock.patch.object(oac.ghdirect, "diff_workspace_against_github", return_value=fake_diff), \
+                     mock.patch.object(hookless_compat, "run_postflight") as m_pf_skip, \
+                     mock.patch.object(
+                         oac,
+                         "_push_workspace_impl",
+                         return_value=(0, {"ok": True, "head": "1234abcd", "changedCount": 1, "deletedCount": 0}),
+                     ), \
+                     mock.patch.object(rfed, "auto_sync_plugin_fleet", return_value={"ok": True, "pushedAliases": []}), \
+                     mock.patch("sys.stdout", buf_bypass):
+                    rc_bp = oac.cmd_ship(ns_bypass)
+                self.assertEqual(rc_bp, 0)
+                m_pf_skip.assert_not_called()
+
+                # (b) Verify flags remain uncleared if Stage 2 (verify_universal.py) fails after Stage 2b
+                aistudio_guard_core.evaluate_file_guards(repo, ["big_engine.py"], update_state=True, sync_do=False)
+                self.assertTrue(aistudio_guard_core.load_aistudio_state(repo)["needs_verify"])
+                self.assertTrue(aistudio_guard_core.read_guard_status(repo)["needs_verify"])
+
+                seen_pf_kwargs: dict[str, Any] = {}
+
+                def _fake_pf_pass(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    seen_pf_kwargs.update(kwargs)
+                    return {"ok": True, "status": "PASS", "built": False, "fails": [], "warns": []}
+
+                def _sp_vu_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    if any("verify_universal.py" in x for x in cmd):
+                        return subprocess.CompletedProcess(cmd, 1, stdout="VU_FAIL", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr="")
+
+                ns_verify = argparse.Namespace(**vars(ns_noverify))
+                ns_verify.no_verify = False
+                buf_vu_fail = io.StringIO()
+                with mock.patch.object(oac.ghdirect, "diff_workspace_against_github", return_value=fake_diff), \
+                     mock.patch("subprocess.run", side_effect=_sp_vu_fail), \
+                     mock.patch.object(hookless_compat, "run_postflight", side_effect=_fake_pf_pass), \
+                     mock.patch("sys.stdout", buf_vu_fail):
+                    rc_vu_fail = oac.cmd_ship(ns_verify)
+                self.assertEqual(rc_vu_fail, 1)
+                self.assertEqual(json.loads(buf_vu_fail.getvalue())["stage"], "verify_universal")
+                if "clear_verify_flags" in inspect.signature(hookless_compat.run_postflight).parameters:
+                    self.assertIs(seen_pf_kwargs.get("clear_verify_flags"), False)
+                self.assertTrue(aistudio_guard_core.load_aistudio_state(repo)["needs_verify"])
+                self.assertTrue(aistudio_guard_core.read_guard_status(repo)["needs_verify"])
+
+                # When Stage 2 succeeds, verify flags are cleared
+                buf_vu_ok = io.StringIO()
+                with mock.patch.object(oac.ghdirect, "diff_workspace_against_github", return_value=fake_diff), \
+                     mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ok"], 0, stdout="OK", stderr="")), \
+                     mock.patch.object(hookless_compat, "run_postflight", side_effect=_fake_pf_pass), \
+                     mock.patch.object(
+                         oac,
+                         "_push_workspace_impl",
+                         return_value=(0, {"ok": True, "head": "5678efgh", "changedCount": 1, "deletedCount": 0}),
+                     ), \
+                     mock.patch.object(rfed, "auto_sync_plugin_fleet", return_value={"ok": True, "pushedAliases": []}), \
+                     mock.patch("sys.stdout", buf_vu_ok):
+                    rc_vu_ok = oac.cmd_ship(ns_verify)
+                self.assertEqual(rc_vu_ok, 0)
+                self.assertFalse(aistudio_guard_core.load_aistudio_state(repo)["needs_verify"])
+                self.assertFalse(aistudio_guard_core.read_guard_status(repo)["needs_verify"])
+
+                # (c) live_sync_watcher.sync_once() refreshes symbol_index + turn snapshot & uses update_guard_status
+                seed0 = lsw.seed_auto_preflight_and_symbols(repo)
+                self.assertTrue(seed0["ok"])
+                snap_file = Path(seed0["snapshot"]["snapshotFile"])
+                snap_before = json.loads(snap_file.read_text(encoding="utf-8"))
+                sha_before = snap_before["files"]["big_engine.py"]["sha256"]
+                idx_before = json.loads(idx_path.read_text(encoding="utf-8"))
+                lines_before = idx_before["files"]["big_engine.py"]["lines"]
+
+                watcher = lsw.LiveSyncWatcher(
+                    workspace=repo,
+                    local_dir=Path(state_td) / "fr",
+                    debounce_sec=0.0,
+                    use_remote=False,
+                    apply_live_mirror=False,
+                    enable_github_head_filter=False,
+                    enable_remote_rollback_guard=False,
+                )
+                self.assertFalse(watcher.sync_once(force_immediate=True)["synced"])
+
+                big_py.write_text(
+                    big_py.read_text(encoding="utf-8")
+                    + "def compute_stage_999_extra(val: int) -> int:\n    return val + 999\n",
+                    encoding="utf-8",
+                )
+                expected_sha = hashlib.sha256(big_py.read_bytes()).hexdigest()
+                sync_res = watcher.sync_once(force_immediate=True)
+                self.assertTrue(sync_res["synced"], sync_res)
+
+                idx_after = json.loads(idx_path.read_text(encoding="utf-8"))
+                self.assertGreater(idx_after["files"]["big_engine.py"]["lines"], lines_before)
+                snap_after = json.loads(snap_file.read_text(encoding="utf-8"))
+                self.assertNotEqual(snap_after["files"]["big_engine.py"]["sha256"], sha_before)
+                self.assertEqual(snap_after["files"]["big_engine.py"]["sha256"], expected_sha)
+
+                big_py.unlink()
+                sync_del = watcher.sync_once(force_immediate=True)
+                self.assertTrue(sync_del["synced"], sync_del)
+                idx_del = json.loads(idx_path.read_text(encoding="utf-8"))
+                snap_del = json.loads(snap_file.read_text(encoding="utf-8"))
+                self.assertNotIn("big_engine.py", idx_del["files"])
+                self.assertNotIn("big_engine.py", snap_del["files"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
 
 
 

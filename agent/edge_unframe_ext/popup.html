@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cavern AI Studio 2x2</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 310px;
+      background: #0b1120;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0 0 4px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #064e3b;
+      color: #6ee7b7;
+      border: 1px solid #10b981;
+    }
+    .sub {
+      color: #94a3b8;
+      font-size: 11.5px;
+      margin: 0 0 12px 0;
+    }
+    button {
+      width: 100%;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      border-radius: 10px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: center;
+    }
+    button.primary {
+      background: #2563eb;
+      border-color: #60a5fa;
+    }
+    button.accent {
+      background: #059669;
+      border-color: #34d399;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .status {
+      margin-top: 4px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      font-size: 11.5px;
+      word-break: break-word;
+    }
+    .status.ok { border-color: #10b981; color: #a7f3d0; }
+    .status.err { border-color: #ef4444; color: #fecaca; }
+    .note {
+      margin-top: 8px;
+      font-size: 10.5px;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <div class="title">
+    <span>Cavern 2x2 Bridge</span>
+    <span class="badge">UNFRAME ON</span>
+  </div>
+  <p class="sub">Libera 4 telas reais do AI Studio no Edge e copia sua sessao Google localmente para o OmniAgent (inclui cookies HttpOnly).</p>
+
+  <button id="btnOpenQuad" class="primary" type="button">Abrir Quad 2x2 (AI Studio Direto)</button>
+  <button id="btnCopySession" class="accent" type="button">Copiar Sessao Google (p/ OmniAgent)</button>
+
+  <div id="statusBox" class="status">Pronto. X-Frame-Options liberado apenas para aistudio.google.com.</div>
+  <p class="note">Seguranca: os cookies ficam 100% locais na area de transferencia do aparelho — nada e enviado para nuvem.</p>
+  <script src="popup.js"></script>
+</body>
+</html>

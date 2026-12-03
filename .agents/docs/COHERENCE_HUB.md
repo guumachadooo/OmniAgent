@@ -16,12 +16,12 @@
 ## 2. DEPRECATED_REGISTRY (`WARN -> GRACE -> TOMBSTONE`)
 <!-- Format: DEP|<id>|<stage>|<path_or_surface>|<replacement>|owner=<owner>|expires_ver=<semver> -->
 DEP|legacy-live-phone-bridge|TOMBSTONE|.agents/scripts/live_phone_bridge.py|omni_agent.py cavernize-cmd|owner=cavern|expires_ver=2.22.0
-DEP|flight-recorder-recover-alias|GRACE|cli:flight_recorder.py recover|flight_recorder.py resume|owner=cavern|expires_ver=2.24.0
-DEP|legacy-error-learner-wrapper|WARN|.agents/scripts/error_learner.py|plan_tool.py learn|owner=dfp|expires_ver=2.24.0
+DEP|flight-recorder-recover-alias|TOMBSTONE|cli:flight_recorder.py recover|flight_recorder.py resume|owner=cavern|expires_ver=2.28.1
+DEP|legacy-error-learner-wrapper|TOMBSTONE|.agents/scripts/error_learner.py|plan_tool.py learn|owner=dfp|expires_ver=2.28.1
 
 ## 3. COVERAGE_MATRIX
-COV|plugin=v2.24.0|triage_domains=8|bp_domains=8|verify_checks=22|hooks=9(unwired=0)
-COV|host_matrix_strict=true|host_entries=11|auto_blocks=2(drifted=0)|deprecated=3
+COV|plugin=v2.28.1|triage_domains=8|bp_domains=8|verify_checks=22|hooks=9(unwired=0)
+COV|host_matrix_strict=true|host_entries=14|auto_blocks=2(drifted=0)|deprecated=3
 
 ## 4. CROSS_REPO_PARITY
 PARITY|SKIP|local_only

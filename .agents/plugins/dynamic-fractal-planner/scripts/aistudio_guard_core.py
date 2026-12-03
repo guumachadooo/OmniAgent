@@ -23,6 +23,7 @@ Provides 100% pure-stdlib automatic parity for hookless/gitless hosts (`ai-studi
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import difflib
 import hashlib
 import json
@@ -30,10 +31,16 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 HOOKS_DIR = SCRIPTS_DIR.parent / "hooks"
@@ -123,9 +130,38 @@ def resolve_gh_head_cache_path(repo: Path, env: Mapping[str, str] | None = None)
     return DEFAULT_GH_HEAD_CACHE_PATH
 
 
+@contextmanager
+def _guard_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an advisory exclusive flock on `lock_path` (graceful no-op when fcntl unavailable)."""
+    if fcntl is None:
+        yield
+        return
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a", encoding="utf-8")
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
@@ -166,15 +202,17 @@ def load_aistudio_state(
 ) -> dict[str, Any]:
     """Load persistent hook state from `/tmp` or recover seamlessly from Cloudflare DO (`fr_hook_state`)."""
     path = resolve_aistudio_state_path(repo, env=env)
+    lock_path = path.with_name(f"{path.name}.lock")
     base = default_aistudio_state(repo)
     local_loaded: dict[str, Any] | None = None
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                local_loaded = raw
-        except Exception:
-            local_loaded = None
+    with _guard_lock(lock_path):
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    local_loaded = raw
+            except Exception:
+                local_loaded = None
 
     remote_loaded: dict[str, Any] | None = None
     if sync_do and do_pull_fn is not None:
@@ -201,10 +239,11 @@ def load_aistudio_state(
             base[k] = v
     base["inherited_from_do"] = inherited_from_do
     if inherited_from_do:
-        try:
-            _atomic_write_json(path, base)
-        except OSError:
-            pass
+        with _guard_lock(lock_path):
+            try:
+                _atomic_write_json(path, base)
+            except OSError:
+                pass
     return base
 
 
@@ -217,14 +256,16 @@ def save_aistudio_state(
     do_push_fn: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     path = resolve_aistudio_state_path(repo, env=env)
+    lock_path = path.with_name(f"{path.name}.lock")
     state["workspace"] = str(Path(repo).resolve())
     state["updated_at_utc"] = _utc_now()
     state["updated_ts"] = round(time.time(), 3)
     _recompute_circuit_breaker(state)
-    try:
-        _atomic_write_json(path, state)
-    except OSError:
-        pass
+    with _guard_lock(lock_path):
+        try:
+            _atomic_write_json(path, state)
+        except OSError:
+            pass
     if sync_do:
         if do_push_fn is not None:
             try:
@@ -856,10 +897,7 @@ def evaluate_file_guards(
         "elapsed_ms": elapsed_ms,
     }
     if write_status_file:
-        try:
-            _atomic_write_json(resolve_guard_status_path(repo_root, env=env), guard_payload)
-        except OSError:
-            pass
+        update_guard_status(repo_root, lambda gs: {**gs, **guard_payload}, env=env)
     return guard_payload
 
 
@@ -888,6 +926,26 @@ def read_guard_status(repo: Path, *, env: Mapping[str, str] | None = None) -> di
         "circuit_breaker_active": False,
         "circuit_breaker_reasons": [],
     }
+
+
+def update_guard_status(
+    repo: Path,
+    updater_fn: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read-modify-write `guard_status.json` under an exclusive advisory `flock`."""
+    gs_path = resolve_guard_status_path(repo, env=env)
+    lock_path = gs_path.with_name(f"{gs_path.name}.lock")
+    with _guard_lock(lock_path):
+        gs = read_guard_status(repo, env=env)
+        res = updater_fn(gs)
+        updated = res if isinstance(res, dict) else gs
+        try:
+            _atomic_write_json(gs_path, updated)
+        except OSError:
+            pass
+        return updated
 
 
 def clear_guard_verification_flags(
@@ -920,20 +978,18 @@ def clear_guard_verification_flags(
 
     gs_path = resolve_guard_status_path(repo, env=env)
     if gs_path.is_file():
-        try:
-            gs = json.loads(gs_path.read_text(encoding="utf-8"))
-            if isinstance(gs, dict):
-                gs["needs_verify"] = bool(state.get("needs_verify"))
-                gs["needs_build"] = bool(state.get("needs_build"))
-                gs["needs_plugin_tests"] = bool(state.get("needs_plugin_tests"))
-                gs["circuit_breaker_active"] = bool(state.get("circuit_breaker_active"))
-                gs["circuit_breaker_reasons"] = list(state.get("circuit_breaker_reasons") or [])
-                if gs.get("violation_count", 0) == 0:
-                    gs["ok"] = True
-                    gs["status"] = "PASS"
-                _atomic_write_json(gs_path, gs)
-        except Exception:
-            pass
+        def _clear_gs(gs: dict[str, Any]) -> dict[str, Any]:
+            gs["needs_verify"] = bool(state.get("needs_verify"))
+            gs["needs_build"] = bool(state.get("needs_build"))
+            gs["needs_plugin_tests"] = bool(state.get("needs_plugin_tests"))
+            gs["circuit_breaker_active"] = bool(state.get("circuit_breaker_active"))
+            gs["circuit_breaker_reasons"] = list(state.get("circuit_breaker_reasons") or [])
+            if gs.get("violation_count", 0) == 0:
+                gs["ok"] = True
+                gs["status"] = "PASS"
+            return gs
+
+        update_guard_status(repo, _clear_gs, env=env)
     return state
 
 

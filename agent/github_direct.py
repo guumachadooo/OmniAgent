@@ -258,6 +258,8 @@ def push_workspace_direct(
     precomputed_diff: dict[str, Any] | None = None,
     max_blob_workers: int = 8,
     progress_cb: Callable[[str], None] | None = None,
+    enforce_guard: bool = True,
+    force_bypass_reason: str = "",
 ) -> dict[str, Any]:
     """Create an atomic multi-file commit on GitHub directly via Git Data API (parallel blob uploads)."""
     t_total = time.monotonic()
@@ -300,6 +302,33 @@ def push_workspace_direct(
             "timingsMs": {"diff": diff_ms, "blobs": 0, "treeCommitRef": 0, "total": int((time.monotonic() - t_total) * 1000)},
             "message": "Workspace already 100% identical to GitHub HEAD (0 changed files).",
         }
+
+    # W63.3 Hard Ship & Direct-Push Guard Gate: block unverified secret leaks or T0/T1 violations unless auditable --force-bypass-reason is provided
+    if enforce_guard and not str(force_bypass_reason or "").strip():
+        dfp_scripts = Path(repo_root).resolve() / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts"
+        if not dfp_scripts.is_dir():
+            dfp_scripts = REPO_ROOT / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts"
+        if dfp_scripts.is_dir():
+            if str(dfp_scripts) not in sys.path:
+                sys.path.insert(0, str(dfp_scripts))
+            try:
+                import aistudio_guard_core  # noqa: E402
+
+                guard_res = aistudio_guard_core.evaluate_file_guards(
+                    Path(repo_root).resolve(),
+                    changed,
+                    deleted_files=deleted,
+                    update_state=True,
+                    sync_do=False,
+                )
+                if not guard_res.get("ok") or guard_res.get("quarantine_auto_mirror"):
+                    top_fails = "; ".join(list(guard_res.get("fails") or [])[:4]) or "guard violation"
+                    raise RuntimeError(
+                        f"DFP Guard Gate BLOCKED push_workspace_direct ({guard_res.get('status', 'FAIL')}): {top_fails}. "
+                        "Fix violations or pass --force-bypass-reason \"<why>\"."
+                    )
+            except ImportError:
+                pass
 
     t_blobs = time.monotonic()
     workers = max(1, min(int(max_blob_workers or 8), len(changed))) if changed else 1

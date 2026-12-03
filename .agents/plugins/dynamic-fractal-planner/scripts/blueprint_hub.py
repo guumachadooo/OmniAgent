@@ -461,7 +461,7 @@ def compact_done_blueprints(
         note = (" ; ".join(note_bits) or "-").replace("|", "/")
         import meta_governance as _mg  # noqa: E402
         anc_specs, fit_specs = _mg.extract_living_anchors_from_text(txt)
-        anc_str = "; ".join(anc_specs).replace("|", "/")[:240] if anc_specs else ""
+        anc_str = "; ".join(anc_specs).replace("|", "/") if anc_specs else ""
         fit_str = " && ".join(fit_specs).replace("|", "/")[:180] if fit_specs else ""
         rec_item = {
             "id": it["id"], "status": it["status"], "tier": it["tier"], "score": str(it["score"]),

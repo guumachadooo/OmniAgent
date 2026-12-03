@@ -33,19 +33,26 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 AGENT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = AGENT_DIR.parent.parent
-if str(AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(AGENT_DIR))
+REPO_ROOT = AGENT_DIR.parents[1] if AGENT_DIR.parent.name == ".agents" else AGENT_DIR.parent
+DFP_SCRIPTS_DIR = REPO_ROOT / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts"
+for _p in (str(AGENT_DIR), str(DFP_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import flight_recorder as fr
-import omni_protocol as proto
+import aistudio_guard_core  # noqa: E402
+import flight_recorder as fr  # noqa: E402
+import omni_protocol as proto  # noqa: E402
 
 DEFAULT_POLL_SEC = 1.5
 DEFAULT_DEBOUNCE_SEC = 1.5
 MAX_FILE_BYTES = 2 * 1024 * 1024
+DEFAULT_SYMBOL_INDEX_PATH = Path("/tmp/.dfp_symbol_index.json")
+SYMBOL_INDEX_EXTS = frozenset({".py", ".cs", ".mjs", ".js", ".ts", ".tsx", ".c", ".cpp", ".h"})
+SYMBOL_INDEX_MIN_LINES = 400
+SYMBOL_INDEX_MAX_FILES = 120
 
 
 def _utc_now() -> str:
@@ -164,6 +171,246 @@ def _quick_stat_signature(workspace: Path) -> dict[str, tuple[int, int]]:
     return sig
 
 
+def _update_guard_status_safe(
+    workspace: Path,
+    updates: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Update `/tmp/.dfp_guard_status.json` via flock-protected `update_guard_status` when available."""
+    updater = getattr(aistudio_guard_core, "update_guard_status", None)
+    if callable(updater):
+        try:
+            updater(workspace, updates, env=env)
+            return
+        except TypeError:
+            def _apply(gs: dict[str, Any]) -> dict[str, Any]:
+                gs.update(updates)
+                return gs
+
+            updater(workspace, _apply, env=env)
+            return
+    gs_path = aistudio_guard_core.resolve_guard_status_path(workspace, env=env)
+    gs = aistudio_guard_core.read_guard_status(workspace, env=env)
+    gs.update(updates)
+    _atomic_write_json(gs_path, gs)
+
+
+def _extract_symbols_for_file(full: Path, text: str, *, max_symbols: int = 24) -> list[str]:
+    """Extract compact symbols using repo_map or planner_state fallback."""
+    import repo_map  # noqa: E402
+
+    fn = getattr(repo_map, "extract_file_symbols", None)
+    if callable(fn):
+        return list(fn(full, max_symbols=max_symbols))
+    fn_map = getattr(repo_map, "extract_symbol_map", None)
+    if callable(fn_map):
+        return list(fn_map(text.splitlines(), full.suffix, max_entries=max_symbols))
+    from planner_state import extract_symbol_map  # noqa: E402
+
+    return list(extract_symbol_map(text.splitlines(), full.suffix, max_entries=max_symbols))
+
+
+def _refresh_turn_snapshot_incremental(
+    ws: Path,
+    hookless_compat: Any,
+    *,
+    changed_files: list[str] | None,
+    deleted_files: list[str] | None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Incrementally patch `snapshot.json` for settled changed/deleted files (<5ms)."""
+    state_dir = hookless_compat._state_dir_for(ws, env=env)
+    snap_file = state_dir / "snapshot.json"
+    if not snap_file.is_file():
+        return None
+    try:
+        snap_doc = json.loads(snap_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    files = snap_doc.get("files")
+    if not isinstance(files, dict):
+        return None
+
+    blobs_dir = state_dir / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    for raw_del in deleted_files or []:
+        rel = str(raw_del).replace("\\", "/").lstrip("/")
+        if rel:
+            files.pop(rel, None)
+
+    for raw_chg in changed_files or []:
+        rel = str(raw_chg).replace("\\", "/").lstrip("/")
+        if not rel:
+            continue
+        full = ws / rel
+        if not hookless_compat._is_snapshot_candidate(rel, Path(rel).name) or not full.is_file() or full.is_symlink():
+            files.pop(rel, None)
+            continue
+        try:
+            st = full.stat()
+            track_text = st.st_size <= hookless_compat.MAX_SNAPSHOT_TEXT_BYTES
+            sha = hookless_compat._hash_and_cache_blob(full, blobs_dir, write_blob=bool(track_text))
+            files[rel] = {
+                "size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+                "sha256": sha,
+                "track_text": bool(track_text),
+            }
+        except OSError:
+            continue
+
+    snap_doc["captured_at_utc"] = _utc_now()
+    tmp_snap = snap_file.with_name(f".snapshot.tmp.{os.getpid()}")
+    tmp_snap.write_text(json.dumps(snap_doc, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_snap, snap_file)
+    return {
+        "seeded": True,
+        "reused": False,
+        "refreshed": True,
+        "filesIndexed": len(files),
+        "snapshotFile": str(snap_file),
+    }
+
+
+def _compute_symbol_entry(ws: Path, rel: str) -> dict[str, Any] | None:
+    ext = Path(rel).suffix.lower()
+    if ext not in SYMBOL_INDEX_EXTS:
+        return None
+    full = ws / rel
+    if not full.is_file():
+        return None
+    try:
+        st = full.stat()
+        if st.st_size < 8000 or st.st_size > 512 * 1024:
+            return None
+        text = full.read_text(encoding="utf-8", errors="ignore")
+        n_lines = len(text.splitlines())
+        if n_lines < SYMBOL_INDEX_MIN_LINES:
+            return None
+        syms = _extract_symbols_for_file(full, text, max_symbols=24)
+        return {"lines": n_lines, "symbols": syms}
+    except OSError:
+        return None
+
+
+def seed_auto_preflight_and_symbols(
+    workspace: Path,
+    *,
+    symbol_index_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    refresh: bool = False,
+    changed_files: list[str] | None = None,
+    deleted_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Auto-seed or incrementally refresh gitless turn snapshot + `/tmp/.dfp_symbol_index.json` (W66.3)."""
+    ws = Path(workspace).resolve()
+    idx_path = (
+        Path(symbol_index_path).resolve()
+        if symbol_index_path is not None
+        else Path(str((env or os.environ).get("DFP_SYMBOL_INDEX_PATH") or DEFAULT_SYMBOL_INDEX_PATH))
+    )
+    snap_info: dict[str, Any] = {"seeded": False}
+    try:
+        import hookless_compat  # noqa: E402
+
+        inc_snap = None
+        if refresh and (changed_files is not None or deleted_files is not None):
+            inc_snap = _refresh_turn_snapshot_incremental(
+                ws,
+                hookless_compat,
+                changed_files=changed_files,
+                deleted_files=deleted_files,
+                env=env,
+            )
+        if inc_snap is not None:
+            snap_info = inc_snap
+        else:
+            snap_res = hookless_compat.capture_turn_snapshot(ws, keep_snapshot=not refresh, env=env)
+            snap_info = {
+                "seeded": True,
+                "reused": bool(snap_res.get("reused")),
+                "refreshed": bool(refresh),
+                "filesIndexed": int(snap_res.get("files_indexed") or 0),
+                "snapshotFile": str(snap_res.get("snapshot_file") or ""),
+            }
+    except Exception as exc:
+        snap_info = {"seeded": False, "error": str(exc)[:160]}
+
+    symbols_map: dict[str, dict[str, Any]] = {}
+    try:
+        used_incremental_idx = False
+        if refresh and idx_path.is_file() and (changed_files is not None or deleted_files is not None):
+            try:
+                existing_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+                existing_files = existing_doc.get("files") if isinstance(existing_doc, dict) else None
+                if isinstance(existing_files, dict):
+                    symbols_map = dict(existing_files)
+                    for raw_del in deleted_files or []:
+                        rel = str(raw_del).replace("\\", "/").lstrip("/")
+                        if rel:
+                            symbols_map.pop(rel, None)
+                    for raw_chg in changed_files or []:
+                        rel = str(raw_chg).replace("\\", "/").lstrip("/")
+                        if not rel:
+                            continue
+                        entry = _compute_symbol_entry(ws, rel)
+                        if entry is None:
+                            symbols_map.pop(rel, None)
+                        elif rel in symbols_map or len(symbols_map) < SYMBOL_INDEX_MAX_FILES:
+                            symbols_map[rel] = entry
+                    used_incremental_idx = True
+            except Exception:
+                symbols_map = {}
+
+        if not used_incremental_idx:
+            for dirpath, dirnames, filenames in os.walk(ws):
+                dirnames[:] = sorted(d for d in dirnames if d not in proto.SKIP_SYNC_DIRS)
+                dpath = Path(dirpath)
+                for fname in sorted(filenames):
+                    if len(symbols_map) >= SYMBOL_INDEX_MAX_FILES:
+                        break
+                    rel = (dpath / fname).relative_to(ws).as_posix()
+                    entry = _compute_symbol_entry(ws, rel)
+                    if entry is not None:
+                        symbols_map[rel] = entry
+                if len(symbols_map) >= SYMBOL_INDEX_MAX_FILES:
+                    break
+
+        _atomic_write_json(
+            idx_path,
+            {
+                "schema": 1,
+                "workspace": str(ws),
+                "updatedUtc": _utc_now(),
+                "fileCount": len(symbols_map),
+                "files": symbols_map,
+            },
+        )
+    except Exception:
+        pass
+
+    try:
+        _update_guard_status_safe(
+            ws,
+            {
+                "auto_preflight_seeded": bool(snap_info.get("seeded")),
+                "symbol_index_files": len(symbols_map),
+                "symbol_index_path": str(idx_path),
+            },
+            env=env,
+        )
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "snapshot": snap_info,
+        "symbolIndexPath": str(idx_path),
+        "symbolIndexFiles": len(symbols_map),
+    }
+
+
 class LiveSyncWatcher:
     def __init__(
         self,
@@ -234,10 +481,14 @@ class LiveSyncWatcher:
             tok = lcap.get_secret("GITHUB_TOKEN", aliases=("GH_TOKEN",))
             if not tok:
                 return None
-            _, tree = ghdirect.fetch_remote_tree("guumachadooo/Cavern", "master", tok)
+            head_sha, tree = ghdirect.fetch_remote_tree("guumachadooo/Cavern", "master", tok)
             if isinstance(tree, dict) and tree:
                 self._gh_tree_cache = tree
                 self._gh_tree_fetched_at = now
+                try:
+                    aistudio_guard_core.save_github_head_blobs_cache(self.workspace, tree, head_sha=str(head_sha or ""))
+                except Exception:
+                    pass
                 return tree
         except Exception:
             pass
@@ -409,6 +660,48 @@ class LiveSyncWatcher:
             self.write_status(running=self.running, note=f"hydration_filtered:{filtered_cnt}")
             return {"ok": True, "synced": False, "reason": "hydration_filtered", "filtered": filtered_cnt, "changed": [], "deleted": []}
 
+        # W63.2 Real-Time Guard Evaluation & Secret Quarantine BEFORE any remote auto_mirror push
+        guard_res = aistudio_guard_core.evaluate_file_guards(
+            self.workspace,
+            changed,
+            deleted_files=deleted,
+            update_state=True,
+            sync_do=self.use_remote,
+        )
+        # W66.3 Shadow postflight EXTRA_REQUESTS status in /tmp/.dfp_guard_status.json (flock protected)
+        try:
+            from planner_state import get_pending_extra_requests, load_project_profile  # noqa: E402
+
+            prof = load_project_profile(self.workspace)
+            _, pending_extra = get_pending_extra_requests(self.workspace, prof)
+            _update_guard_status_safe(
+                self.workspace,
+                {
+                    "shadow_extra_pending": len(pending_extra),
+                    "auto_postflight_shadow": "PASS" if (guard_res.get("ok") and not pending_extra) else "FAIL",
+                },
+            )
+        except Exception:
+            pass
+        if guard_res.get("quarantine_auto_mirror"):
+            self.last_result = {
+                "quarantined": True,
+                "secretMirrored": False,
+                "guardStatus": guard_res.get("status", "FAIL"),
+                "fails": list(guard_res.get("fails") or [])[:5],
+            }
+            self.write_status(running=self.running, note="quarantined_secret")
+            return {
+                "ok": False,
+                "synced": False,
+                "quarantined": True,
+                "secret_mirrored": False,
+                "reason": "secret_quarantined",
+                "changed": changed,
+                "deleted": deleted,
+                "guard": guard_res,
+            }
+
         # Fresh-container safety guard: NEVER overwrite an active remote checkpoint with un-restored rollback edits!
         protected, protect_reason = self._is_remote_rollback_protected()
         if protected:
@@ -464,15 +757,29 @@ class LiveSyncWatcher:
             "writtenOnPhone": len(lm.get("written") or []),
             "alreadySyncedOnPhone": int(lm.get("alreadySynced") or 0),
             "skippedConflicts": self.skipped_conflicts,
+            "guardStatus": guard_res.get("status", "PASS"),
+            "secretMirrored": False,
             "termuxError": str(t2.get("error") or "")[:200],
             "cloudError": str((tiers.get("cloud") or {}).get("error") or "")[:200],
         }
         self.write_status(running=self.running, note="synced")
+        # Refresh advisory symbol index & turn snapshot incrementally (<50ms) so neither goes stale post-boot
+        try:
+            seed_auto_preflight_and_symbols(
+                self.workspace,
+                refresh=True,
+                changed_files=changed,
+                deleted_files=deleted,
+            )
+        except Exception:
+            pass
         return {
             "ok": True,
             "synced": True,
+            "secret_mirrored": False,
             "changed": changed,
             "deleted": deleted,
+            "guard": guard_res,
             "result": self.last_result,
         }
 
@@ -503,6 +810,8 @@ class LiveSyncWatcher:
             return 0
         self._wait_for_workspace_quiescence()
         self.ensure_baseline()
+        # W66.3 Auto-seed turn snapshot + advisory symbol index on daemon boot (0 LLM quota)
+        seed_auto_preflight_and_symbols(self.workspace)
         # Prime stat cache once without triggering remote push on clean startup
         scan_workspace_fast(self.workspace, self.stat_cache)
         self.write_status(running=True, note="watching")

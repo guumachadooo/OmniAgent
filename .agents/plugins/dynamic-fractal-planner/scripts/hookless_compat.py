@@ -782,6 +782,74 @@ def _build_ship_command(repo: Path, host: dict[str, Any], next_act: str) -> str:
     return 'python3 -B .agents/plugins/dynamic-fractal-planner/scripts/plan_tool.py closeout --summary "<summary>" --next "' + safe_next + '"'
 
 
+def _load_real_prior_texts(
+    repo_root: Path,
+    diff: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Load real prior baseline file contents for modified files (never synthesize from current lines)."""
+    prior_texts: dict[str, str] = {}
+    created_set = set(diff.get("created") or [])
+    changed_files = list(diff.get("changed_files") or [])
+    diff_source = str(diff.get("diff_source") or "")
+
+    snap_files: dict[str, Any] = {}
+    blobs_dir: Path | None = None
+    if diff_source == "turn_snapshot":
+        state_dir = _state_dir_for(repo_root, env=env)
+        snap_file = state_dir / "snapshot.json"
+        blobs_dir = state_dir / "blobs"
+        if snap_file.is_file():
+            try:
+                snap_data = json.loads(snap_file.read_text(encoding="utf-8"))
+                if isinstance(snap_data.get("files"), dict):
+                    snap_files = snap_data["files"]
+            except Exception:
+                snap_files = {}
+
+    for rel in changed_files:
+        if rel in created_set:
+            continue
+        prior_txt: str | None = None
+        if diff_source == "turn_snapshot":
+            old_sha = str((snap_files.get(rel) or {}).get("sha256") or "")
+            if old_sha and blobs_dir is not None:
+                blob_path = blobs_dir / f"{old_sha[:16]}.bin"
+                if blob_path.is_file():
+                    try:
+                        raw_b = blob_path.read_bytes()
+                        if len(raw_b) <= aistudio_guard_core.MAX_TEXT_GUARD_BYTES:
+                            prior_txt = raw_b.decode("utf-8", errors="ignore")
+                    except OSError:
+                        prior_txt = None
+            if prior_txt is None:
+                prior_txt = aistudio_guard_core.load_undo_baseline_text(repo_root, rel, env=env)
+        elif diff_source == "git":
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(repo_root), "show", f"HEAD:{rel}"],
+                    capture_output=True,
+                    text=True,
+                    errors="ignore",
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    prior_txt = res.stdout
+            except Exception:
+                prior_txt = None
+            if prior_txt is None:
+                prior_txt = aistudio_guard_core.load_undo_baseline_text(repo_root, rel, env=env)
+        else:
+            prior_txt = aistudio_guard_core.load_undo_baseline_text(repo_root, rel, env=env)
+
+        if prior_txt is not None:
+            prior_texts[rel] = prior_txt
+
+    return prior_texts
+
+
 def run_postflight(
     repo: Path,
     *,
@@ -795,6 +863,7 @@ def run_postflight(
     run_build: bool = False,
     run_plugin_tests_flag: bool = True,
     clear_snapshot: bool = False,
+    clear_verify_flags: bool = True,
     prefer_snapshot: bool = False,
     env: Mapping[str, str] | None = None,
     profile: dict[str, Any] | None = None,
@@ -858,22 +927,8 @@ def run_postflight(
     fails.extend(v_fails)
     warns.extend(v_warns)
 
-    # W63.1 Real-time File Guard parity evaluation (secret quarantine, C# 8.0, W^X, ratchet, wiring)
-    # When exact added_lines hunks are known from turn snapshot / undo baseline, construct prior_texts
-    # so shift-left diff_rules check ONLY newly added lines (never legacy untouched lines).
-    prior_texts_for_guard: dict[str, str] = {}
-    if diff.get("snapshot_present") and isinstance(diff.get("added_lines"), dict):
-        for rel in changed_files:
-            full = repo_root / rel
-            if not full.is_file() or rel in (diff.get("created") or []):
-                continue
-            try:
-                cur_lines = full.read_text(encoding="utf-8", errors="ignore").splitlines()
-                added_line_nums = {no for no, _ in (diff["added_lines"].get(rel) or [])}
-                unchanged_lines = [ln for idx, ln in enumerate(cur_lines, start=1) if idx not in added_line_nums]
-                prior_texts_for_guard[rel] = "\n".join(unchanged_lines)
-            except OSError:
-                pass
+    # W63.1 / W66.x Real-time File Guard parity evaluation (load real prior baseline text)
+    prior_texts_for_guard = _load_real_prior_texts(repo_root, diff, env=env)
 
     guard_res = aistudio_guard_core.evaluate_file_guards(
         repo_root,
@@ -939,7 +994,7 @@ def run_postflight(
         with contextlib.redirect_stdout(io.StringIO()):
             plugin_tests_ran = verify_universal.run_plugin_tests(plugin_root, fails, fast=True)
 
-    if not fails:
+    if not fails and clear_verify_flags:
         aistudio_guard_core.clear_guard_verification_flags(
             repo_root,
             cleared_verify=True,
@@ -1029,8 +1084,144 @@ def run_postflight(
     }
 
 
+def _stamp_auto_postflight_status(
+    repo: Path,
+    *,
+    mode: str,
+    ok: bool,
+    status: str,
+    fails: list[str],
+    elapsed_ms: float,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Persist latest auto-postflight result into `/tmp/.dfp_guard_status.json` for dashboard & CLI piggyback."""
+    try:
+        def _updater(gs: dict[str, Any]) -> dict[str, Any]:
+            gs["auto_postflight_wired"] = True
+            gs["last_auto_postflight_utc"] = _utc_now()
+            gs["last_auto_postflight_mode"] = mode
+            gs["last_auto_postflight_status"] = status
+            gs["last_auto_postflight_ok"] = bool(ok)
+            gs["last_auto_postflight_ms"] = elapsed_ms
+            gs["last_auto_postflight_fails"] = list(fails[:6])
+            if not ok:
+                gs["ok"] = False
+                gs["status"] = status
+                existing_fails = list(gs.get("fails") or [])
+                for f in fails[:6]:
+                    if f not in existing_fails:
+                        existing_fails.append(f)
+                gs["fails"] = existing_fails
+            elif int(gs.get("violation_count") or 0) == 0:
+                gs["ok"] = True
+                gs["status"] = "PASS"
+                gs["fails"] = []
+            else:
+                v_msgs = {str(v.get("message") or "") for v in (gs.get("violations") or []) if isinstance(v, dict)}
+                gs["fails"] = [f for f in (gs.get("fails") or []) if f in v_msgs or str(f).startswith("FILE_GUARD|")]
+            return gs
+
+        aistudio_guard_core.update_guard_status(repo, _updater, env=env)
+    except Exception:
+        pass
+
+
+def run_auto_gate(
+    repo: Path,
+    *,
+    mode: str = "lint",
+    env: Mapping[str, str] | None = None,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-opt-in automatic postflight gate invoked by `package.json` `build`/`lint` (`compile_applet`/`lint_applet`)."""
+    t0 = time.monotonic()
+    eff_mode = "build" if str(mode or "").strip().lower() == "build" else "lint"
+    e = env if env is not None else os.environ
+    repo_root = Path(repo).resolve()
+
+    if (
+        str(e.get("DFP_SKIP_AUTO_POSTFLIGHT") or "") == "1"
+        or str(e.get("DFP_IN_AUTO_GATE") or "") == "1"
+        or str(e.get("PLANNER_RUNNING_PLUGIN_TESTS") or "") == "1"
+    ):
+        return {
+            "ok": True,
+            "skipped": True,
+            "mode": eff_mode,
+            "status": "SKIP",
+            "fails": [],
+            "warns": [],
+            "receipt_lines": [f"AUTO_POSTFLIGHT|SKIP|mode={eff_mode}|reason=env_guard"],
+        }
+
+    prof = profile if isinstance(profile, dict) else load_project_profile_with_warnings(repo_root)[0]
+    if eff_mode == "build":
+        diff = compute_turn_diff(repo_root, env=e)
+        changed_files = list(diff["changed_files"])
+        prior_texts = _load_real_prior_texts(repo_root, diff, env=e)
+        guard_res = aistudio_guard_core.evaluate_file_guards(
+            repo_root,
+            changed_files,
+            deleted_files=diff["deleted"],
+            prior_texts=prior_texts,
+            env=e,
+            profile=prof,
+            update_state=True,
+            sync_do=False,
+        )
+        fails: list[str] = [f"FILE_GUARD|{f}" for f in (guard_res.get("fails") or [])]
+        extra_rel, pending_extra = get_pending_extra_requests(repo_root, prof)
+        if pending_extra:
+            fails.append(f"EXTRA_REQUESTS|`{extra_rel}` has {len(pending_extra)} pending item(s).")
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        ok = len(fails) == 0
+        status = "PASS" if ok else f"FAIL({len(fails)})"
+        _stamp_auto_postflight_status(repo_root, mode="build", ok=ok, status=status, fails=fails, elapsed_ms=elapsed_ms, env=e)
+        lines = [
+            f"AUTO_POSTFLIGHT|mode=build|{status}|diff={diff['diff_source']}(+{len(diff['created'])}/~{len(diff['modified'])}/-{len(diff['deleted'])})|ms={elapsed_ms}",
+            *[f"  [FAIL] {f}" for f in fails[:6]],
+        ]
+        return {
+            "ok": ok,
+            "skipped": False,
+            "mode": "build",
+            "status": status,
+            "elapsed_ms": elapsed_ms,
+            "fails": fails,
+            "warns": [],
+            "guard": guard_res,
+            "receipt_lines": lines,
+        }
+
+    # mode == "lint": full read-only/idempotent postflight (no workspace mutation, no heavy plugin test re-run)
+    res = run_postflight(
+        repo_root,
+        do_sync=False,
+        run_build=False,
+        run_plugin_tests_flag=False,
+        clear_snapshot=False,
+        env=e,
+        profile=prof,
+    )
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    _stamp_auto_postflight_status(
+        repo_root,
+        mode="lint",
+        ok=bool(res["ok"]),
+        status=str(res["status"]),
+        fails=list(res.get("fails") or []),
+        elapsed_ms=elapsed_ms,
+        env=e,
+    )
+    lines = [
+        f"AUTO_POSTFLIGHT|mode=lint|{res['status']}|ms={elapsed_ms}",
+        *list(res.get("receipt_lines") or []),
+    ]
+    return {**res, "skipped": False, "mode": "lint", "receipt_lines": lines}
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Universal Hookless Multi-Host Workflow Compatibility Layer (DFP v2.26.0).")
+    parser = argparse.ArgumentParser(description="Universal Hookless Multi-Host Workflow Compatibility Layer (DFP v2.28.0).")
     parser.add_argument("--workspace", default=None, help="Workspace root override.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1052,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
     p_post.add_argument("--no-plugin-tests", action="store_true")
     p_post.add_argument("--clear-snapshot", action="store_true")
     p_post.add_argument("--prefer-snapshot", action="store_true")
+    p_post.add_argument("--auto-gate", choices=["build", "lint"], default="", help="Fast automatic gate mode for build/lint scripts.")
     p_post.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
@@ -1068,6 +1260,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "postflight":
+        if getattr(args, "auto_gate", ""):
+            res = run_auto_gate(ws, mode=str(args.auto_gate))
+            print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else "\n".join(res["receipt_lines"]))
+            return 0 if res["ok"] else 1
         res = run_postflight(
             ws,
             prompt=args.prompt,

@@ -357,6 +357,84 @@
           "how": "runs identically"
         }
       }
+    },
+    {
+      "id": "mesh-coordinator",
+      "category": "dual-adapted",
+      "paths": [
+        "agent/mesh_coordinator.py"
+      ],
+      "purpose": "Cloudflare DO multi-account subagent and cooperative mesh engine",
+      "per_host": {
+        "ai-studio-cloud": {
+          "mode": "cloud_route",
+          "how": "uses tokens/relay/tarball hydration"
+        },
+        "antigravity-termux": {
+          "mode": "local_adapted",
+          "how": "prefers native git/gh/local scratch + loopback IPC"
+        },
+        "ci-runner": {
+          "mode": "ci_native",
+          "how": "runs tests/checks only"
+        },
+        "local-ide": {
+          "mode": "local_adapted",
+          "how": "prefers native git/fs; relay optional"
+        }
+      }
+    },
+    {
+      "id": "manifest",
+      "category": "ai-studio-only",
+      "paths": [
+        "agent/edge_unframe_ext/manifest.json"
+      ],
+      "purpose": "Edge MV3 AI Studio unframe and cookie exporter extension",
+      "per_host": {
+        "ai-studio-cloud": {
+          "mode": "active",
+          "how": "runs in AI Studio cloud container"
+        },
+        "antigravity-termux": {
+          "mode": "skip_preserve",
+          "how": "preserve compatibility; do not execute locally"
+        },
+        "ci-runner": {
+          "mode": "test_only",
+          "how": "unit-test if applicable"
+        },
+        "local-ide": {
+          "mode": "optional",
+          "how": "preserve compatibility"
+        }
+      }
+    },
+    {
+      "id": "antigravity-chat-sync",
+      "category": "dual-adapted",
+      "paths": [
+        "agent/antigravity_chat_sync.py"
+      ],
+      "purpose": "E2E Tampermonkey X-Ray and Antigravity SQLite/FTS5 transcript sync",
+      "per_host": {
+        "ai-studio-cloud": {
+          "mode": "cloud_route",
+          "how": "uses tokens/relay/tarball hydration"
+        },
+        "antigravity-termux": {
+          "mode": "local_adapted",
+          "how": "prefers native git/gh/local scratch + loopback IPC"
+        },
+        "ci-runner": {
+          "mode": "ci_native",
+          "how": "runs tests/checks only"
+        },
+        "local-ide": {
+          "mode": "local_adapted",
+          "how": "prefers native git/fs; relay optional"
+        }
+      }
     }
   ]
 }

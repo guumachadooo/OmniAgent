@@ -1,4 +1,4 @@
-# Universal Dynamic Fractal Planner & Token-Diet Rules (v5 / Plugin v2.26.0)
+# Universal Dynamic Fractal Planner & Token-Diet Rules (v5 / Plugin v2.28.1)
 
 CLI: `scripts/` (`plan_tool.py`, `hookless_compat.py`, `coherence_engine.py`, `meta_governance.py`, `fitness_ratchet.py`, `domains.json`, `blueprint_engine.py`, `blueprint_hub.py`, `wave_scheduler.py`, `qa_gate.py`, `verify_universal.py`, `verify_wiring.py`, `host_context.py`, `error_learner.py`, `live_diagnostics.py`, `live_bridge_client.py`, `self_evolve.py`, `log_digest.py`, `repo_map.py`, `model_mode_cache.py`, `plugin_diagnostics.py`).
 

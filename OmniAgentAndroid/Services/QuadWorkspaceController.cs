@@ -1170,17 +1170,32 @@ public sealed partial class QuadWorkspaceController : IQuadActivityHost, IDispos
     }
 
     public void OnAuthExpiredDetected(int slotIndex, int httpStatus, string detail) {
-        activity.RunOnUiThread(() => {
-            if (isDisposed || authBanner == null || authBannerText == null) {
+        if (isDisposed) {
+            return;
+        }
+        _ = Task.Run(() => {
+            GoogleSessionCookieImporter.CookieJarAudit jar;
+            try {
+                jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
+            } catch (Exception ex) {
+                OmniLogger.Warn("QUAD", $"AuthExpired CookieJarAudit warning: {ex.Message}");
+                jar = new GoogleSessionCookieImporter.CookieJarAudit();
+            }
+            if (isDisposed) {
                 return;
             }
-            GoogleSessionCookieImporter.CookieJarAudit jar = GoogleSessionCookieImporter.AuditWebViewCookieJar();
-            string osidMark = jar.HasAiStudioOsid ? "✓" : "✗";
-            string tsMark = jar.HasGooglePsidTs ? "✓" : "✗";
-            authBannerText.Text = string.Format(S["QuadAuthExpiredFmt"], slotIndex + 1, httpStatus, osidMark, tsMark);
-            bannerDismissedManually = false;
-            authBanner.Visibility = ViewStates.Visible;
-            RefreshClipboardHintState();
+            activity.RunOnUiThread(() => {
+                if (isDisposed || authBanner == null || authBannerText == null) {
+                    return;
+                }
+                string osidMark = jar.HasAiStudioOsid ? "✓" : "✗";
+                string tsMark = jar.HasGooglePsidTs ? "✓" : "✗";
+                authBannerText.Text = string.Format(S["QuadAuthExpiredFmt"], slotIndex + 1, httpStatus, osidMark, tsMark);
+                if (!bannerDismissedManually) {
+                    authBanner.Visibility = ViewStates.Visible;
+                    RefreshClipboardHintState();
+                }
+            });
         });
     }
 

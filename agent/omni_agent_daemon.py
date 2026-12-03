@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import hmac
 import http.server
+import io
 import json
 import os
 import platform
@@ -34,13 +35,16 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -802,9 +806,30 @@ class OmniAgentDaemon:
         last_knock_wake = 0.0
         idle_ticks = 0
         reset_streak = 0
+        daemon_script_file = Path(__file__).resolve()
+        try:
+            boot_mtime = daemon_script_file.stat().st_mtime
+        except OSError:
+            boot_mtime = 0.0
+        last_mtime_check = time.time()
         try:
             while self.running:
                 now = time.time()
+                if boot_mtime > 0 and now - last_mtime_check >= 12.0:
+                    last_mtime_check = now
+                    try:
+                        cur_mtime = daemon_script_file.stat().st_mtime
+                        if cur_mtime > boot_mtime + 0.5:
+                            print(f"[OmniAgent] Detected updated daemon script on disk (mtime {cur_mtime:.0f} > {boot_mtime:.0f}); hot-reloading process...", flush=True)
+                            if local_server is not None:
+                                try:
+                                    local_server.shutdown()
+                                    local_server.server_close()
+                                except Exception:
+                                    pass
+                            os.execv(sys.executable, [sys.executable, "-B"] + sys.argv)
+                    except OSError:
+                        pass
                 if now - last_probe >= 1800.0:
                     hb_interval = self.probe_heartbeat_interval()
                     last_probe = now
@@ -1066,6 +1091,72 @@ def _inspect_local_triad(default_repo: Path) -> dict[str, Any]:
     }
 
 
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    v = int(value)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_len_field(field_num: int, payload: bytes) -> bytes:
+    return _pb_varint((field_num << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def build_edge_unframe_extension_packages(ext_dir: Path, key_path: Path | None = None) -> dict[str, Any]:
+    """Packs `.agents/agent/edge_unframe_ext/` into a ZIP and spec-compliant signed CRX3 binary."""
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    version = str(manifest.get("version") or "1.0.0")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fp in sorted(p for p in ext_dir.rglob("*") if p.is_file()):
+            rel = fp.relative_to(ext_dir).as_posix()
+            zi = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi, fp.read_bytes())
+    zip_bytes = buf.getvalue()
+    crx_bytes = b""
+    ext_id = ""
+    openssl_bin = shutil.which("openssl")
+    if openssl_bin:
+        try:
+            kp = key_path or (Path.home() / ".omni_agent" / "edge_ext_signing_key.pem")
+            kp.parent.mkdir(parents=True, exist_ok=True)
+            if not kp.is_file():
+                subprocess.run([openssl_bin, "genrsa", "-out", str(kp), "2048"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    os.chmod(kp, 0o600)
+                except OSError:
+                    pass
+            pub_der = subprocess.check_output([openssl_bin, "rsa", "-in", str(kp), "-pubout", "-outform", "DER"], stderr=subprocess.DEVNULL)
+            crx_id_bytes = hashlib.sha256(pub_der).digest()[:16]
+            ext_id = "".join(chr(ord("a") + ((b >> 4) & 0xF)) + chr(ord("a") + (b & 0xF)) for b in crx_id_bytes)
+            signed_header_data = _pb_len_field(1, crx_id_bytes)
+            sign_input = b"CRX3 SignedData\x00" + struct.pack("<I", len(signed_header_data)) + signed_header_data + zip_bytes
+            with tempfile.NamedTemporaryFile(delete=False) as tmp_in:
+                tmp_in.write(sign_input)
+                tmp_in_path = tmp_in.name
+            try:
+                sig = subprocess.check_output([openssl_bin, "dgst", "-sha256", "-sign", str(kp), tmp_in_path], stderr=subprocess.DEVNULL)
+            finally:
+                try:
+                    os.unlink(tmp_in_path)
+                except OSError:
+                    pass
+            proof = _pb_len_field(1, pub_der) + _pb_len_field(2, sig)
+            header = _pb_len_field(2, proof) + _pb_len_field(10000, signed_header_data)
+            crx_bytes = b"Cr24" + struct.pack("<II", 3, len(header)) + header + zip_bytes
+        except Exception:
+            crx_bytes = b""
+    return {"version": version, "extensionId": ext_id, "zipBytes": zip_bytes, "crxBytes": crx_bytes}
+
+
 def start_local_fs_server(
     pair_secret_hex: str,
     repo_path: Path,
@@ -1077,6 +1168,25 @@ def start_local_fs_server(
     expected_key = derive_local_fs_key(pair_secret_hex)
     allowed_roots = _allowed_local_roots(repo_path)
     started_ts = time.time()
+    local_sync_lock = threading.Lock()
+    local_mesh_signals: list[dict[str, Any]] = []
+
+    def _resolve_bridge_dir() -> Path:
+        tmp_dir = str(Path(tempfile.gettempdir()).resolve())
+        repo_str = str(repo_path)
+        if repo_str.startswith("/tmp/") or repo_str.startswith(tmp_dir + os.sep) or repo_str == tmp_dir:
+            d = repo_path / "ai_studio_bridge"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        for cand in DEFAULT_ANTIGRAVITY_CANDIDATES:
+            p = Path(cand)
+            if p.is_dir():
+                d = p / "ai_studio_bridge"
+                d.mkdir(parents=True, exist_ok=True)
+                return d
+        d = repo_path / ".agents" / "local_bridge"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
 
     class LocalFsHandler(http.server.BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -1089,13 +1199,51 @@ def start_local_fs_server(
         def log_message(self, format: str, *args: Any) -> None:
             return  # Keep daemon stdout clean
 
+        def _send_cors_headers(self) -> None:
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin.startswith("https://aistudio.google.com") or origin.startswith("https://www.google.com"):
+                allow_origin = origin
+            else:
+                allow_origin = "https://aistudio.google.com"
+            self.send_header("Access-Control-Allow-Origin", allow_origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Omni-Local-Key, X-Device-Hash, X-Agent-Key, X-Agent-Channel")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self) -> None:
+            try:
+                self.send_response(204)
+                self._send_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(code)
+                self._send_cors_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _send_raw_js(self, code: int, text: str) -> None:
+            self._send_raw_bytes(code, text.encode("utf-8"), "text/javascript; charset=utf-8")
+
+        def _send_raw_bytes(self, code: int, body: bytes, content_type: str, filename: str = "") -> None:
+            try:
+                self.send_response(code)
+                self._send_cors_headers()
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                if filename:
+                    self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
@@ -1110,7 +1258,7 @@ def start_local_fs_server(
 
         def _read_body_json(self) -> dict[str, Any]:
             try:
-                length = min(int(self.headers.get("Content-Length") or "0"), 1_048_576)
+                length = min(int(self.headers.get("Content-Length") or "0"), 2_097_152)
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 parsed = json.loads(raw.decode("utf-8", errors="replace"))
                 return parsed if isinstance(parsed, dict) else {}
@@ -1127,11 +1275,84 @@ def start_local_fs_server(
                     pass
 
         def _handle_get(self) -> None:
-            if not self._check_auth():
-                return
             parsed = urllib.parse.urlparse(self.path)
             route = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+
+            # Public userscript download endpoint for 1-tap Tampermonkey installation/auto-update on localhost
+            if route == "/local/userscript/aistudio_cloud_mirror.user.js":
+                us_path = repo_path / ".agents" / "agent" / "aistudio_cloud_mirror.user.js"
+                if not us_path.is_file():
+                    us_path = SCRIPT_DIR / "aistudio_cloud_mirror.user.js"
+                if not us_path.is_file():
+                    self._send_json(404, {"ok": False, "error": "Userscript not found"})
+                    return
+                self._send_raw_js(200, us_path.read_text(encoding="utf-8", errors="replace"))
+                return
+
+            if route == "/local/userscript/meta":
+                us_path = repo_path / ".agents" / "agent" / "aistudio_cloud_mirror.user.js"
+                if not us_path.is_file():
+                    us_path = SCRIPT_DIR / "aistudio_cloud_mirror.user.js"
+                if not us_path.is_file():
+                    self._send_json(404, {"ok": False, "error": "Userscript not found"})
+                    return
+                raw_txt = us_path.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"//\s*@version\s+([0-9A-Za-z._-]+)", raw_txt)
+                ver = m.group(1) if m else "0.0.0"
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "version": ver,
+                        "sha256": hashlib.sha256(raw_txt.encode("utf-8")).hexdigest()[:16],
+                        "bytes": len(raw_txt.encode("utf-8")),
+                        "localInstallUrl": f"http://127.0.0.1:{port}/local/userscript/aistudio_cloud_mirror.user.js",
+                        "githubRawUrl": "https://raw.githubusercontent.com/guumachadooo/Cavern/master/.agents/agent/aistudio_cloud_mirror.user.js",
+                    },
+                )
+                return
+
+            if route in (
+                "/local/edge-ext/meta",
+                "/local/edge-ext/cavern-aistudio-unframe.zip",
+                "/local/edge-ext/cavern-aistudio-unframe.crx",
+            ):
+                ext_dir = repo_path / ".agents" / "agent" / "edge_unframe_ext"
+                if not ext_dir.is_dir():
+                    ext_dir = SCRIPT_DIR / "edge_unframe_ext"
+                if not ext_dir.is_dir():
+                    self._send_json(404, {"ok": False, "error": "edge_unframe_ext directory not found"})
+                    return
+                pkg = build_edge_unframe_extension_packages(ext_dir)
+                if route == "/local/edge-ext/meta":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "version": pkg["version"],
+                            "extensionId": pkg["extensionId"],
+                            "crxReady": bool(pkg["crxBytes"]),
+                            "zipBytes": len(pkg["zipBytes"]),
+                            "crxBytes": len(pkg["crxBytes"]),
+                            "crxUrl": f"http://127.0.0.1:{port}/local/edge-ext/cavern-aistudio-unframe.crx",
+                            "zipUrl": f"http://127.0.0.1:{port}/local/edge-ext/cavern-aistudio-unframe.zip",
+                        },
+                    )
+                    return
+                if route.endswith(".zip"):
+                    self._send_raw_bytes(200, pkg["zipBytes"], "application/zip", "cavern-aistudio-unframe.zip")
+                    return
+                if not pkg["crxBytes"]:
+                    self._send_json(503, {"ok": False, "error": "openssl unavailable for CRX3 signing; download .zip instead"})
+                    return
+                self._send_raw_bytes(
+                    200, pkg["crxBytes"], "application/x-chrome-extension", "cavern-aistudio-unframe.crx"
+                )
+                return
+
+            if not self._check_auth():
+                return
 
             if route == "/local/health":
                 self._send_json(
@@ -1142,6 +1363,8 @@ def start_local_fs_server(
                         "version": AGENT_VERSION,
                         "hostname": platform.node(),
                         "uptimeSec": int(time.time() - started_ts),
+                        "supportsLocalTranscript": True,
+                        "supportsQuadMesh": True,
                         "roots": [
                             {"label": "Cavern", "path": "/root/.gemini/antigravity/scratch/Cavern"},
                             {"label": "OmniAgent", "path": "/root/.gemini/antigravity/scratch/OmniAgent"},
@@ -1153,6 +1376,63 @@ def start_local_fs_server(
                         ],
                     },
                 )
+                return
+
+            if route == "/local/transcript/list":
+                bdir = _resolve_bridge_dir() / "local_transcripts"
+                convs: list[dict[str, Any]] = []
+                if bdir.is_dir():
+                    for fp in sorted(bdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]:
+                        try:
+                            doc = json.loads(fp.read_text(encoding="utf-8"))
+                            convs.append(
+                                {
+                                    "convId": doc.get("convId") or fp.stem,
+                                    "title": doc.get("title") or "AI Studio Chat",
+                                    "urlPath": doc.get("urlPath") or "",
+                                    "updatedAtUtc": doc.get("updatedAtUtc") or "",
+                                    "quotaInterrupted": bool(doc.get("quotaInterrupted")),
+                                    "eventCount": len(doc.get("events") or []),
+                                    "timelineCount": len(doc.get("timeline") or []),
+                                }
+                            )
+                        except Exception:
+                            continue
+                self._send_json(200, {"ok": True, "total": len(convs), "conversations": convs})
+                return
+
+            if route == "/local/transcript/pull":
+                conv_id = re.sub(r"[^A-Za-z0-9_-]", "_", (qs.get("convId") or [""])[0])[:80]
+                bdir = _resolve_bridge_dir() / "local_transcripts"
+                if not conv_id and bdir.is_dir():
+                    files = sorted(bdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if files:
+                        conv_id = files[0].stem
+                fp = bdir / f"{conv_id}.json" if conv_id else None
+                if not fp or not fp.is_file():
+                    self._send_json(200, {"ok": True, "convId": conv_id, "events": [], "timeline": []})
+                    return
+                try:
+                    doc = json.loads(fp.read_text(encoding="utf-8"))
+                    self._send_json(200, {"ok": True, **doc})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if route == "/local/mesh/signals":
+                slot = (qs.get("slot") or [""])[0].strip()
+                after_ts = float((qs.get("afterTs") or ["0"])[0] or 0)
+                with local_sync_lock:
+                    now_ms = time.time() * 1000.0
+                    # Prune signals older than 10 minutes
+                    local_mesh_signals[:] = [s for s in local_mesh_signals if now_ms - float(s.get("tsMs") or 0) < 600_000]
+                    matched = [
+                        s
+                        for s in local_mesh_signals
+                        if float(s.get("tsMs") or 0) > after_ts
+                        and (not slot or str(s.get("targetSlot", "*")) in ("*", "all", slot))
+                    ]
+                self._send_json(200, {"ok": True, "signals": matched[-20:]})
                 return
 
             if route == "/local/triad":
@@ -1260,6 +1540,197 @@ def start_local_fs_server(
                 return
             route = urllib.parse.urlparse(self.path).path
             body = self._read_body_json()
+
+            if route == "/local/transcript/xray":
+                bdir = _resolve_bridge_dir()
+                xray_path = bdir / "local_xray_latest.json"
+                doc = {
+                    "ok": True,
+                    "updatedAtUtc": _utc_now(),
+                    "source": str(body.get("source") or "tampermonkey-local"),
+                    "report": body.get("report") if isinstance(body.get("report"), dict) else body,
+                }
+                with local_sync_lock:
+                    xray_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                self._send_json(200, {"ok": True, "updatedAtUtc": doc["updatedAtUtc"], "savedPath": str(xray_path)})
+                return
+
+            if route == "/local/transcript/append":
+                raw_conv = str(body.get("convId") or "").strip()
+                conv_id = re.sub(r"[^A-Za-z0-9_-]", "_", raw_conv)[:80]
+                if not conv_id:
+                    self._send_json(400, {"ok": False, "error": "convId required"})
+                    return
+                bdir = _resolve_bridge_dir()
+                tdir = bdir / "local_transcripts"
+                tdir.mkdir(parents=True, exist_ok=True)
+                fp = tdir / f"{conv_id}.json"
+
+                incoming_events = body.get("events") if isinstance(body.get("events"), list) else []
+                incoming_timeline = body.get("timeline") if isinstance(body.get("timeline"), list) else []
+                meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+                title = str(meta.get("title") or body.get("title") or "AI Studio Chat")[:140]
+                url_path = str(meta.get("urlPath") or body.get("urlPath") or "")[:180]
+                quota_interrupted = bool(body.get("quotaInterrupted") or meta.get("quotaInterrupted"))
+
+                skipped_downgrades = 0
+                appended_count = 0
+                sqlite_synced = False
+                with local_sync_lock:
+                    existing_doc: dict[str, Any] = {}
+                    if fp.is_file():
+                        try:
+                            existing_doc = json.loads(fp.read_text(encoding="utf-8"))
+                        except Exception:
+                            existing_doc = {}
+                    ev_map: dict[str, dict[str, Any]] = {}
+                    for old_ev in existing_doc.get("events") or []:
+                        if isinstance(old_ev, dict) and old_ev.get("eventId"):
+                            ev_map[str(old_ev["eventId"])] = old_ev
+
+                    seq_counter = int(existing_doc.get("lastSeq") or len(ev_map))
+                    for ev in incoming_events:
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_body = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+                        eid = str(ev.get("eventId") or ev_body.get("eventId") or "").strip()
+                        if not eid:
+                            continue
+                        new_think = str(ev_body.get("thinking") or ev.get("thinking") or "")
+                        new_text = str(ev_body.get("text") or ev.get("text") or "")
+                        ev_quota = bool(ev_body.get("quotaInterrupted") or ev.get("quotaInterrupted") or quota_interrupted)
+                        if ev_quota:
+                            quota_interrupted = True
+                        old_ev = ev_map.get(eid)
+                        if old_ev:
+                            old_think = str(old_ev.get("thinking") or "")
+                            old_text = str(old_ev.get("text") or "")
+                            # Never overwrite longer captured thinking with collapsed DOM empty/short thinking
+                            if len(old_think) > len(new_think):
+                                if len(new_text) <= len(old_text):
+                                    skipped_downgrades += 1
+                                    continue
+                                new_think = old_think
+                        seq_counter += 1
+                        appended_count += 1
+                        ev_tools = ev_body.get("tools") if isinstance(ev_body.get("tools"), list) else (ev.get("tools") if isinstance(ev.get("tools"), list) else [])
+                        ev_timeline = (
+                            ev_body.get("timeline")
+                            if isinstance(ev_body.get("timeline"), list)
+                            else (ev.get("timeline") if isinstance(ev.get("timeline"), list) else (old_ev.get("timeline", []) if old_ev else []))
+                        )
+                        ev_role = str(ev_body.get("role") or ev.get("role") or "model")
+                        ev_kind = str(ev_body.get("kind") or ev.get("kind") or "turn")
+                        ev_source = str(ev_body.get("source") or ev.get("source") or "dom")
+                        ev_index = int(ev_body.get("index") if ev_body.get("index") is not None else (ev.get("index") if ev.get("index") is not None else len(ev_map)))
+                        ev_ts = int(ev_body.get("tsMs") or ev.get("tsMs") or int(time.time() * 1000))
+                        ev_record = {
+                            "seq": seq_counter,
+                            "eventId": eid,
+                            "index": ev_index,
+                            "role": ev_role,
+                            "kind": ev_kind,
+                            "source": ev_source,
+                            "text": new_text,
+                            "thinking": new_think,
+                            "tools": ev_tools,
+                            "timeline": ev_timeline,
+                            "quotaInterrupted": ev_quota,
+                            "tsMs": ev_ts,
+                            "receivedAtUtc": _utc_now(),
+                        }
+                        ev_record["payload"] = {
+                            "eventId": eid,
+                            "index": ev_index,
+                            "role": ev_role,
+                            "kind": ev_kind,
+                            "source": ev_source,
+                            "text": new_text,
+                            "thinking": new_think,
+                            "tools": ev_tools,
+                            "timeline": ev_timeline,
+                            "quotaInterrupted": ev_quota,
+                            "tsMs": ev_ts,
+                        }
+                        ev_map[eid] = ev_record
+
+                    # Merge chronological DOM mutation timeline (append-only deduped by frame key)
+                    merged_timeline: list[dict[str, Any]] = list(existing_doc.get("timeline") or [])
+                    seen_tl = {f"{x.get('kind')}|{x.get('label')}|{x.get('detail','')[:80]}" for x in merged_timeline if isinstance(x, dict)}
+                    for item in incoming_timeline:
+                        if not isinstance(item, dict):
+                            continue
+                        k = f"{item.get('kind')}|{item.get('label')}|{str(item.get('detail',''))[:80]}"
+                        if k not in seen_tl:
+                            seen_tl.add(k)
+                            merged_timeline.append(item)
+                    merged_timeline = merged_timeline[-300:]
+
+                    ordered_events = sorted(ev_map.values(), key=lambda x: (int(x.get("index") or 0), int(x.get("seq") or 0)))
+                    any_ev_quota = any(bool(x.get("quotaInterrupted")) for x in ordered_events)
+                    saved_doc = {
+                        "convId": conv_id,
+                        "title": title,
+                        "urlPath": url_path,
+                        "updatedAtUtc": _utc_now(),
+                        "lastSeq": seq_counter,
+                        "quotaInterrupted": bool(quota_interrupted or any_ev_quota),
+                        "meta": {**meta, "title": title, "urlPath": url_path, "updatedAtUtc": _utc_now()},
+                        "events": ordered_events,
+                        "timeline": merged_timeline,
+                    }
+                    tmp_fp = fp.with_suffix(".json.tmp")
+                    tmp_fp.write_text(json.dumps(saved_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_fp, fp)
+
+                    # Instantly sync into local Antigravity SQLite + ai_studio_bridge/chats/*.md!
+                    try:
+                        import antigravity_chat_sync as agcs
+
+                        if not agcs.is_gallery_stub_conv_id(conv_id):
+                            ag_root = agcs.resolve_antigravity_root()
+                            sync_res = agcs.sync_conversation_to_antigravity(
+                                ag_root,
+                                conv_id=conv_id,
+                                meta=saved_doc["meta"],
+                                events=ordered_events,
+                            )
+                            sqlite_synced = bool(sync_res.get("sqliteSynced"))
+                    except Exception:
+                        sqlite_synced = False
+
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "convId": conv_id,
+                        "appended": appended_count,
+                        "eventCount": len(ordered_events),
+                        "timelineCount": len(merged_timeline),
+                        "skippedDowngrades": skipped_downgrades,
+                        "sqliteSynced": sqlite_synced,
+                        "quotaInterrupted": saved_doc["quotaInterrupted"],
+                    },
+                )
+                return
+
+            if route == "/local/mesh/poke":
+                sig = {
+                    "id": str(body.get("id") or f"poke_{int(time.time() * 1000)}"),
+                    "kind": str(body.get("kind") or "AUTO_POKE_DOT"),
+                    "sourceSlot": str(body.get("sourceSlot") or ""),
+                    "targetSlot": str(body.get("targetSlot") or "*"),
+                    "prompt": str(body.get("prompt") or ".")[:500],
+                    "convId": str(body.get("convId") or ""),
+                    "reason": str(body.get("reason") or ""),
+                    "tsMs": int(time.time() * 1000),
+                }
+                with local_sync_lock:
+                    local_mesh_signals.append(sig)
+                    if len(local_mesh_signals) > 80:
+                        del local_mesh_signals[:-80]
+                self._send_json(200, {"ok": True, "signal": sig})
+                return
 
             if route == "/local/fs/export":
                 req_path = str(body.get("path") or "")

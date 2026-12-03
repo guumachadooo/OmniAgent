@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "Cavern AI Studio 2x2 Unframe & Session Bridge",
+  "version": "1.0.4",
+  "description": "Libera Quad 2x2 direto no Google AI Studio (remove X-Frame-Options apenas para aistudio.google.com) e copia todos os cookies Google/AI Studio disponiveis de uma vez para o OmniAgent.",
+  "permissions": [
+    "declarativeNetRequest",
+    "cookies",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://aistudio.google.com/*",
+    "https://accounts.google.com/*",
+    "https://google.com/*",
+    "https://*.google.com/*",
+    "https://www.google.com.br/*",
+    "https://*.google.com.br/*",
+    "https://*.googleapis.com/*",
+    "https://*.gstatic.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.withgoogle.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "cavern_aistudio_unframe_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://aistudio.google.com/*",
+        "https://www.google.com/*",
+        "https://www.google.com.br/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "Cavern AI Studio 2x2 + Sessao",
+    "default_popup": "popup.html"
+  }
+}

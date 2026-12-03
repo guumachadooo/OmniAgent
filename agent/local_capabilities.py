@@ -114,6 +114,22 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _is_plausible_secret_value(key: str, val: str) -> bool:
+    """Reject obvious single-char/placeholder values (e.g., dummy UI popup dismissals) without leaking secrets."""
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if key == "CAVERN_RELAY_URL":
+        return s.startswith("https://") and "." in s[8:] and not any(ch.isspace() for ch in s)
+    if key == "CLOUDFLARE_WORKER_NAME":
+        if len(s) < 2 or len(s) > 63:
+            return False
+        return all(ch.isalnum() or ch == "-" for ch in s)
+    if key == "CLOUDFLARE_ACCOUNT_ID":
+        return 16 <= len(s) <= 64 and all(ch in "0123456789abcdefABCDEF" for ch in s)
+    return len(s) >= 8
+
+
 def _read_dev_server_proc_env() -> dict[str, str]:
     """Read ONLY whitelisted keys from the running local preview server process."""
     found: dict[str, str] = {}
@@ -133,8 +149,9 @@ def _read_dev_server_proc_env() -> dict[str, str]:
                 if "=" not in entry:
                     continue
                 k, v = entry.split("=", 1)
-                if k in allowed and v.strip():
-                    found[k] = v.strip()
+                clean_v = v.strip()
+                if k in allowed and _is_plausible_secret_value(k, clean_v):
+                    found[k] = clean_v
             if found:
                 break
         except Exception:
@@ -147,7 +164,7 @@ def _resolve_relay_for_vault(cf_token: str, relay_url: str = "", runtime_file: P
     import deploy_worker
 
     explicit = (relay_url or "").strip().rstrip("/")
-    if explicit:
+    if explicit and _is_plausible_secret_value("CAVERN_RELAY_URL", explicit):
         wname = deploy_worker.infer_worker_name_from_url(explicit) or "cavernize-diag-relay"
         return explicit, "", wname
 
@@ -158,7 +175,7 @@ def _resolve_relay_for_vault(cf_token: str, relay_url: str = "", runtime_file: P
         str(rt.get("CAVERN_RELAY_URL") or "").strip(),
         deploy_worker.load_profile_relay_url(),
     ):
-        if cand:
+        if cand and _is_plausible_secret_value("CAVERN_RELAY_URL", cand):
             clean = cand.rstrip("/")
             wname = deploy_worker.infer_worker_name_from_url(clean) or "cavernize-diag-relay"
             return clean, "", wname
@@ -476,14 +493,14 @@ def resolve_secret_with_source(
     # 1. Direct process environment
     for k in keys:
         val = os.environ.get(k, "").strip()
-        if val:
+        if val and _is_plausible_secret_value(k, val):
             return val, f"env:{k}"
 
     # 2. Private runtime env bridge written by local preview server (/tmp, mode 0600)
     rt = _read_json_safe(runtime_file)
     for k in keys:
         val = str(rt.get(k) or "").strip()
-        if val:
+        if val and _is_plausible_secret_value(k, val):
             return val, f"runtime_file:{k}"
 
     # 3. Running preview server process environment (in-memory only)
@@ -491,7 +508,7 @@ def resolve_secret_with_source(
         proc_env = _read_dev_server_proc_env()
         for k in keys:
             val = proc_env.get(k, "").strip()
-            if val:
+            if val and _is_plausible_secret_value(k, val):
                 return val, f"dev_server_proc:{k}"
 
     # 4. Private /tmp vault (fallback to legacy .agents/.bridge_vault.json if present)
@@ -503,7 +520,7 @@ def resolve_secret_with_source(
         vf = _VAULT_FIELD_MAP.get(k)
         if vf:
             val = str(vault.get(vf) or "").strip()
-            if val:
+            if val and _is_plausible_secret_value(k, val):
                 return val, f"vault:{vf}"
 
     # 5. Local Termux/Debian OmniAgent daemon config (~/.omni_agent/config.json, read-only)
@@ -514,7 +531,7 @@ def resolve_secret_with_source(
             cf = _OMNI_CONFIG_FIELD_MAP.get(k)
             if cf:
                 val = str(omni_cfg.get(cf) or "").strip()
-                if val:
+                if val and _is_plausible_secret_value(k, val):
                     return val, f"omni_local_config:{cf}"
 
     # 6. Single-Key Cloudflare Encrypted Vault transparent auto-hydration (only when CLOUDFLARE_API_TOKEN is available)
@@ -528,7 +545,7 @@ def resolve_secret_with_source(
             rt2 = _read_json_safe(runtime_file)
             for k in keys:
                 val = str(rt2.get(k) or "").strip()
-                if val:
+                if val and _is_plausible_secret_value(k, val):
                     return val, f"cloudflare_vault:{k}"
 
     return "", "none"

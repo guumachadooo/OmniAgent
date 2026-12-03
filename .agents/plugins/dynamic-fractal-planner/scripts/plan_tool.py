@@ -1143,6 +1143,7 @@ def cmd_hookless_compat(args: argparse.Namespace, ws_root: Path) -> int:
         ("--next", "next"),
         ("--roadmap", "roadmap"),
         ("--wave", "wave"),
+        ("--auto-gate", "auto_gate"),
     ):
         val = getattr(args, attr, "")
         if val:
@@ -1160,6 +1161,20 @@ def cmd_hookless_compat(args: argparse.Namespace, ws_root: Path) -> int:
         if getattr(args, attr, False):
             sub_argv.append(flag)
     return hookless_compat.main(sub_argv)
+
+
+def cmd_shims(args: argparse.Namespace, ws_root: Path) -> int:
+    """Install, uninstall, or inspect AI Studio container shell shims (`aistudio_shell_shims.py`)."""
+    import aistudio_shell_shims  # noqa: E402
+
+    sub_argv = ["--workspace", str(ws_root), f"--{args.shims_action}"]
+    if getattr(args, "shim_dir", ""):
+        sub_argv.extend(["--shim-dir", str(args.shim_dir)])
+    if getattr(args, "quiet", False):
+        sub_argv.append("--quiet")
+    if getattr(args, "json", False):
+        sub_argv.append("--json")
+    return aistudio_shell_shims.main(sub_argv)
 
 
 def cmd_map(args: argparse.Namespace, ws_root: Path) -> int:
@@ -1536,7 +1551,14 @@ def main() -> None:
     p_post.add_argument("--no-plugin-tests", action="store_true")
     p_post.add_argument("--clear-snapshot", action="store_true")
     p_post.add_argument("--prefer-snapshot", action="store_true")
+    p_post.add_argument("--auto-gate", choices=["build", "lint"], default="")
     p_post.add_argument("--json", action="store_true")
+
+    p_sh = sub.add_parser("shims", help="Install, uninstall, or inspect AI Studio container shell shims (install|uninstall|status).")
+    p_sh.add_argument("shims_action", choices=["install", "uninstall", "status"])
+    p_sh.add_argument("--shim-dir", default="")
+    p_sh.add_argument("--quiet", action="store_true")
+    p_sh.add_argument("--json", action="store_true")
 
     p_map = sub.add_parser("map", help="Print compact [SYMBOL_MAP] line-number index for a large file.")
     p_map.add_argument("file")
@@ -1601,6 +1623,8 @@ def main() -> None:
         raise SystemExit(cmd_host(args, ws_root))
     if args.cmd in ("preflight", "postflight"):
         raise SystemExit(cmd_hookless_compat(args, ws_root))
+    if args.cmd == "shims":
+        raise SystemExit(cmd_shims(args, ws_root))
     if args.cmd == "map":
         raise SystemExit(cmd_map(args, ws_root))
     if args.cmd == "read":

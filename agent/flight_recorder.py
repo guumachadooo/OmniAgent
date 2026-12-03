@@ -26,6 +26,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -35,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 AGENT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = AGENT_DIR.parent.parent
+REPO_ROOT = AGENT_DIR.parents[1] if AGENT_DIR.parent.name == ".agents" else AGENT_DIR.parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
@@ -2164,8 +2165,73 @@ def render_resume_packet(data: dict[str, Any], *, compact: bool = False) -> str:
     if data.get("envAlert"):
         lines.append(f"ENV_ALERT|{_clip_line(data['envAlert'], 160)}")
 
+    for gl in list(data.get("guardPiggyback") or [])[:3]:
+        lines.append(_clip_line(gl, 180))
+
+    bct = data.get("browserChatTail")
+    if isinstance(bct, dict) and bct.get("convId"):
+        q_flag = int(bool(bct.get("quotaInterrupted")))
+        u_txt = _clip_line(bct.get("lastUser") or "", 70)
+        th_txt = _clip_line(bct.get("lastThoughtTail") or "", 80)
+        tl_txt = _clip_line(",".join((bct.get("tools") or [])[-4:]), 50)
+        lines.append(
+            f"BROWSER_CHAT_TAIL|conv={bct.get('convId')}|src={bct.get('source', 'cloud')}|quota_int={q_flag}"
+            f"|user={u_txt or '-'}|thought={th_txt or '-'}|tools={tl_txt or '-'}"
+        )
+
+    if data.get("sessionBootLine"):
+        lines.append(_clip_line(data["sessionBootLine"], 180))
+
     lines.append(f"ACTION|{data.get('action') or 'READY_TO_RESUME'}")
     return "\n".join(lines[:35])
+
+
+def _extract_chat_tail_summary(conv_id: str, events: list[dict[str, Any]], source: str, quota_flag: bool = False) -> dict[str, Any]:
+    last_user = ""
+    last_thought = ""
+    last_text = ""
+    tools: list[str] = []
+    q_int = bool(quota_flag)
+    quota_re = re.compile(
+        r"(?:atingiu o limite di[aá]rio|reached your daily limit|quota exceeded|resource_exhausted|\bcanceled\b)",
+        re.I,
+    )
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        role = str(ev.get("role") or "").lower()
+        txt = str(ev.get("text") or "").strip()
+        th = str(ev.get("thinking") or "").strip()
+        if ev.get("quotaInterrupted") or quota_re.search(txt):
+            q_int = True
+        if role == "user" and txt:
+            # Strip trailing collapsed model chrome if an older script merged user+model
+            clean_u = re.split(r"\n(?:Gemini \d|Canceled\n|Action history\n|Faça upgrade para continuar)", txt)[0].strip()
+            if clean_u:
+                last_user = clean_u
+        elif txt:
+            last_text = txt
+        if th:
+            last_thought = th
+        for t in ev.get("tools") or []:
+            ts = str(t).strip()
+            if ts and ts not in tools:
+                tools.append(ts)
+        for tl in ev.get("timeline") or []:
+            if isinstance(tl, dict) and str(tl.get("kind") or "").startswith("TOOL"):
+                lbl = str(tl.get("label") or "").strip()
+                if lbl and lbl not in tools:
+                    tools.append(lbl)
+    return {
+        "convId": conv_id,
+        "source": source,
+        "quotaInterrupted": q_int,
+        "eventCount": len(events),
+        "lastUser": last_user[-220:] if last_user else "",
+        "lastThoughtTail": last_thought[-240:] if last_thought else "",
+        "lastModelTail": last_text[-200:] if last_text else "",
+        "tools": tools[-8:],
+    }
 
 
 def resume_session(
@@ -2195,6 +2261,20 @@ def resume_session(
             if not tok:
                 return {}
             diff = ghdirect.diff_workspace_against_github(workspace, token=tok, sync_deletes=True)
+            if isinstance(diff.get("ghBlobs"), dict) and diff["ghBlobs"]:
+                try:
+                    dfp_scripts = workspace / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts"
+                    if str(dfp_scripts) not in sys.path:
+                        sys.path.insert(0, str(dfp_scripts))
+                    import aistudio_guard_core  # noqa: E402
+
+                    aistudio_guard_core.save_github_head_blobs_cache(
+                        workspace,
+                        {k: v[0] if isinstance(v, (list, tuple)) else str(v) for k, v in diff["ghBlobs"].items()},
+                        head_sha=str(diff.get("headSha") or ""),
+                    )
+                except Exception:
+                    pass
             return {
                 "changed": diff.get("changed") or [],
                 "deleted": diff.get("deleted") or [],
@@ -2212,7 +2292,95 @@ def resume_session(
         except Exception:
             return ""
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    def _probe_mesh_status() -> dict[str, Any]:
+        if not use_remote:
+            return {}
+        try:
+            auth = _try_resolve_remote_auth(url_arg, pair_secret_arg, admin_key_arg)
+            if not auth:
+                return {}
+            relay, secret, admin = auth
+            headers = proto.derive_agent_headers(secret, channel="termux", admin_key=admin)
+            st, resp = proto.http_json(
+                "GET",
+                f"{proto.validate_https_url(relay)}/v1/mesh/status?envelopes=0",
+                headers,
+                timeout=3,
+            )
+            if st < 400 and isinstance(resp, dict) and resp.get("ok"):
+                return resp
+        except Exception:
+            pass
+        return {}
+
+    def _probe_browser_chat_tail() -> dict[str, Any]:
+        # 1. Check local disk transcripts first (instant <5ms when available on Termux or local_bridge)
+        local_candidates = [
+            Path("/root/.gemini/antigravity/ai_studio_bridge/local_transcripts"),
+            workspace / ".agents" / "local_bridge" / "local_transcripts",
+            local_dir / "local_transcripts",
+        ]
+        best_local: dict[str, Any] | None = None
+        best_local_mtime = 0.0
+        for ldir in local_candidates:
+            if not ldir.is_dir():
+                continue
+            for fp in sorted(ldir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:4]:
+                try:
+                    doc = json.loads(fp.read_text(encoding="utf-8"))
+                    cid = str(doc.get("convId") or fp.stem)
+                    evs = doc.get("events") or []
+                    if evs:
+                        best_local = _extract_chat_tail_summary(cid, evs, "local", bool(doc.get("quotaInterrupted")))
+                        best_local_mtime = fp.stat().st_mtime
+                        break
+                except Exception:
+                    continue
+            if best_local:
+                break
+
+        if not use_remote:
+            return best_local or {}
+
+        # 2. Check Cloudflare DO /v1/transcript/list + pull
+        try:
+            import antigravity_chat_sync as agcs
+
+            auth = _try_resolve_remote_auth(url_arg, pair_secret_arg, admin_key_arg)
+            if not auth:
+                return best_local or {}
+            relay, secret, admin = auth
+            listed = agcs.list_cloud_conversations(relay, secret, admin)
+            convs = [
+                c
+                for c in (listed.get("conversations") or [])
+                if isinstance(c, dict) and c.get("convId") and not agcs.is_gallery_stub_conv_id(str(c.get("convId")))
+            ]
+            if not convs:
+                return best_local or {}
+            top_cid = str(convs[0]["convId"])
+            pulled = agcs.pull_cloud_conversation(relay, secret, top_cid, admin_key=admin, limit=25)
+            evs = pulled.get("events") or []
+            if evs:
+                cloud_tail = _extract_chat_tail_summary(
+                    top_cid,
+                    evs,
+                    "local+cloud" if best_local else "cloud",
+                    bool((pulled.get("meta") or {}).get("quotaInterrupted")),
+                )
+                if best_local and best_local.get("convId") == top_cid:
+                    # Merge whichever has richer thought tail
+                    if len(best_local.get("lastThoughtTail", "")) > len(cloud_tail.get("lastThoughtTail", "")):
+                        cloud_tail["lastThoughtTail"] = best_local["lastThoughtTail"]
+                    cloud_tail["quotaInterrupted"] = bool(cloud_tail.get("quotaInterrupted") or best_local.get("quotaInterrupted"))
+                elif best_local and time.time() - best_local_mtime < 120 and best_local.get("quotaInterrupted"):
+                    return best_local
+                return cloud_tail
+        except Exception:
+            pass
+        return best_local or {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         f_rec = pool.submit(
             recover_session,
             workspace=workspace,
@@ -2225,13 +2393,63 @@ def resume_session(
         )
         f_gh = pool.submit(_probe_github_dirty)
         f_env = pool.submit(_probe_env_alert)
+        f_mesh = pool.submit(_probe_mesh_status)
+        f_chat = pool.submit(_probe_browser_chat_tail)
 
         rec = f_rec.result()
         gh_dirty = f_gh.result()
         env_alert = f_env.result()
+        mesh_st = f_mesh.result()
+        browser_chat_tail = f_chat.result()
 
     handoff = _read_compact_handoff(workspace)
     extra_req = _read_pending_extra_requests(workspace)
+
+    guard_piggyback: list[str] = []
+    session_boot_line = ""
+    try:
+        dfp_scripts = workspace / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts"
+        if dfp_scripts.is_dir():
+            if str(dfp_scripts) not in sys.path:
+                sys.path.insert(0, str(dfp_scripts))
+            import aistudio_guard_core  # noqa: E402
+
+            ai_state = aistudio_guard_core.load_aistudio_state(workspace)
+            guard_st = aistudio_guard_core.read_guard_status()
+            guard_piggyback = aistudio_guard_core.format_cli_piggyback_lines(workspace, max_lines=3)
+            session_boot_line = (
+                f"SESSION_BOOT|guard={guard_st.get('status', 'PASS')}|turn={ai_state.get('turn_count', 0)}"
+                f"|edits={ai_state.get('edit_count', 0)}|cb={int(bool(guard_st.get('circuit_breaker')))}"
+            )
+    except Exception:
+        pass
+
+    if isinstance(mesh_st, dict) and mesh_st.get("ok"):
+        m_slices = mesh_st.get("slices") or []
+        pending_subs = [s for s in m_slices if isinstance(s, dict) and s.get("kind") == "subagent" and s.get("status") == "pending"]
+        staged_subs = [s for s in m_slices if isinstance(s, dict) and s.get("kind") == "subagent" and s.get("status") == "staged"]
+        active_mesh_slices = [s for s in m_slices if isinstance(s, dict) and s.get("kind") == "slice" and s.get("status") in ("pending", "claimed", "staged")]
+        if pending_subs:
+            ps = pending_subs[0]
+            sub_line = f"SUBAGENT_JOB_PENDING|id={ps.get('sliceId')}|role={ps.get('role', 'subagent')}|act=run `omni_agent.py mesh subagent-work`"
+            if not any(ln.startswith("SUBAGENT_JOB_PENDING|") for ln in guard_piggyback):
+                guard_piggyback.append(sub_line)
+            if session_boot_line:
+                session_boot_line += f"|subagent=PENDING:{ps.get('sliceId')}"
+        elif staged_subs:
+            ss = staged_subs[-1]
+            done_line = f"SUBAGENT_DONE|id={ss.get('sliceId')}|act=run `omni_agent.py mesh subagent-apply`"
+            if not any(ln.startswith("SUBAGENT_DONE|") for ln in guard_piggyback):
+                guard_piggyback.append(done_line)
+            if session_boot_line:
+                session_boot_line += f"|subagent=DONE:{ss.get('sliceId')}"
+        if active_mesh_slices and mesh_st.get("mode") == "mesh":
+            wid = mesh_st.get("waveId") or "wave"
+            m_line = f"MESH_ACTIVE|wave={wid}|slices={len(active_mesh_slices)}|done={int(bool(mesh_st.get('waveDone')))}"
+            if not any(ln.startswith(("MESH_ACTIVE|", "MESH_SIGNAL|")) for ln in guard_piggyback):
+                guard_piggyback.append(m_line)
+            if session_boot_line:
+                session_boot_line += f"|mesh={wid}"
 
     cp = rec.get("checkpoint") or {}
     rb = rec.get("rollback") or {}
@@ -2334,6 +2552,9 @@ def resume_session(
         "handoff": handoff,
         "pendingExtraRequests": extra_req,
         "envAlert": env_alert,
+        "guardPiggyback": guard_piggyback,
+        "browserChatTail": browser_chat_tail,
+        "sessionBootLine": session_boot_line,
         "errors": rec.get("errors") or {},
         "action": action,
         "elapsedSec": round(time.monotonic() - t0, 3),
@@ -2582,9 +2803,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rsm.add_argument("--skip-github", action="store_true", help="Skip GitHub HEAD diff probe")
     p_rsm.add_argument("--skip-termux-diff", action="store_true", help="Skip Termux uncommitted-vs-origin diff probe")
 
-    p_rec = sub.add_parser("recover", help="Probe all 3 tiers, detect workspace rollback, and print recovery brief")
-    p_rec.add_argument("--json", action="store_true", help="Output machine-readable JSON instead of compact brief")
-
     p_res = sub.add_parser("restore", help="Restore rolled-back workspace edits from verified omni-delta-v1 snapshot or Termux repo")
     p_res.add_argument("--source", choices=("auto", "local", "cloud", "termux", "termux-repo"), default="auto")
     p_res.add_argument("--dry-run", action="store_true")
@@ -2700,42 +2918,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(render_resume_packet(res, compact=bool(args.compact)))
         return 0 if res.get("ok") else 1
-
-    if args.action == "recover":
-        res = recover_session(
-            workspace=workspace,
-            local_dir=local_dir,
-            use_remote=use_remote,
-            url_arg=args.url,
-            pair_secret_arg=args.pair_secret,
-            admin_key_arg=args.admin_key,
-        )
-        if args.json:
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-        else:
-            if not res.get("found"):
-                print("[FLIGHT_RECORDER] No active or prior checkpoint found across reachable tiers.")
-                if res.get("errors"):
-                    print(f"[FLIGHT_RECORDER] Tier notes: {json.dumps(res['errors'])}")
-            else:
-                cp = res["checkpoint"]
-                rb = res["rollback"]
-                print(f"[FLIGHT_RECORDER] Freshest tier={res['freshestTier']} | session={cp.get('sessionId')} | seq=#{cp.get('seq')} | status={cp.get('status')} | tiers={list(res['tiers'].keys())}")
-                if rb.get("rollbackDetected"):
-                    print(
-                        f"[ROLLBACK_DETECTED] reverted={len(rb['reverted'])} missing={len(rb['missing'])} reappeared={len(rb['reappeared'])}"
-                    )
-                    for r in rb["reverted"][:10]:
-                        print(f"  - REVERTED: {r['path']} (expected {r['expected']}, disk {r['actual']})")
-                    for m in rb["missing"][:10]:
-                        print(f"  - MISSING:  {m}")
-                    if res.get("restoreCommand"):
-                        print(f"[RESTORE_CMD] {res['restoreCommand']}")
-                else:
-                    print(f"[WORKSPACE_SYNC] OK (intact={rb.get('intactCount', 0)}/{rb.get('trackedCount', 0)})")
-                print("")
-                print(res["diaryMarkdown"].rstrip())
-        return 0
 
     if args.action == "restore":
         res = restore_session(
