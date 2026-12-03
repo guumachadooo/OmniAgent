@@ -27,6 +27,9 @@ TRACKED_TOOLS = frozenset({
     "run_command",
     "enter_plan_mode",
     "exit_plan_mode",
+    "invoke_subagent",
+    "swarm",
+    "run_workflow",
 })
 
 
@@ -127,8 +130,9 @@ def _run_post_tool_inner(is_pre: bool) -> None:
         _emit_ok(True)
         return
 
-    if str(HOOKS_DIR) not in sys.path:
-        sys.path.insert(0, str(HOOKS_DIR))
+    for p in (str(HOOKS_DIR), str(SCRIPTS_DIR)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
     from planner_state import (  # noqa: E402
         get_paths,
         has_active_turn_plan,
@@ -298,6 +302,30 @@ def _run_post_tool_inner(is_pre: bool) -> None:
                 hook_state["file_edit_last_inv"] = {}
                 hook_state["cb_triggered_key"] = ""
                 changed = True
+
+    elif name == "run_workflow" and not has_error:
+        hook_state["workflows_run"] = int(hook_state.get("workflows_run") or 0) + 1
+        changed = True
+        try:
+            import capability_governor  # noqa: E402
+
+            capability_governor.record_capability_adoption("wave_workflow", "used")
+        except Exception:
+            pass
+
+    elif name == "invoke_subagent" and not has_error:
+        try:
+            import capability_governor  # noqa: E402
+            from schema_migrations import resolve_delegation_config  # noqa: E402
+
+            role_prompt = f"{args.get('Role') or args.get('role') or ''} {args.get('Prompt') or args.get('prompt') or ''}".lower()
+            if any(m in role_prompt for m in ("destroyer", "red-team", "red team", "cold-context", "qa gate")):
+                capability_governor.record_capability_adoption("qa_destroyer", "used")
+            elif capability_governor.is_impl_subagent_call(args, resolve_delegation_config(profile)):
+                hook_state["manual_impl_subagents"] = int(hook_state.get("manual_impl_subagents") or 0) + 1
+                changed = True
+        except Exception:
+            pass
 
     if changed:
         save_json(hook_file, hook_state)

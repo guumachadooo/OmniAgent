@@ -69,8 +69,8 @@ DEFAULT_DELEGATION_CONFIG: dict[str, Any] = {
     "wave_orchestration": {
         "enabled": True,
         "default_mode": "seq",
-        "max_width_termux": 2,
-        "max_width_local": 4,
+        "max_width_termux": 0,
+        "max_width_local": 0,
         "lease_ttl_secs": 3600,
         "enable_lease_guard": True,
         "shared_hotspots": [
@@ -96,7 +96,9 @@ DEFAULT_DELEGATION_CONFIG: dict[str, Any] = {
         "default_ro_model": "flash_lite",
         "default_write_model": "flash",
         "require_explicit_workflow_model": True,
-        "enforce_termux_width_guard": True,
+        "enforce_termux_width_guard": False,
+        "enforce_workflow_over_manual": True,
+        "manual_subagent_limit_with_active_bp": 1,
     },
 }
 

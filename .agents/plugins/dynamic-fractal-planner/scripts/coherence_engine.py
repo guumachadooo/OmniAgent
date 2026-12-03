@@ -288,7 +288,7 @@ def render_coherence_hub(repo: Path, *, local_only: bool = True, dep_entries: li
         lines.append("DEP|none|TOMBSTONE|cli:none|none|owner=dfp|expires_ver=0.0.0")
     lines.extend([
         "", "## 3. COVERAGE_MATRIX",
-        f"COV|plugin=v{pver}|triage_domains={len(dom.get('triage_domains') or {})}|bp_domains={len(dom.get('blueprint_domains') or {})}|verify_checks={len(v_checks)}|hooks={h_cov['disk']}(unwired={len(h_cov['unwired'])})",
+        f"COV|plugin=v{pver}|triage_domains={len(dom.get('triage_domains') or {})}|bp_domains={len(dom.get('blueprint_domains') or {})}|verify_checks={len(v_checks)}|hooks={h_cov['disk']}(unwired={len(h_cov['unwired'])})|caps={len(dom.get('capabilities') or {})}",
         f"COV|host_matrix_strict={str(bool(hm.get('strict_coverage'))).lower()}|host_entries={len(hm.get('entries') or [])}|auto_blocks={auto_res['checked']}(drifted={len(auto_res['drifted'])})|deprecated={len(deps)}",
         "", "## 4. CROSS_REPO_PARITY", f"PARITY|{fleet['status']}",
     ])
@@ -310,6 +310,9 @@ def run_coherence_check(repo: Path, *, local_only: bool = True, profile: dict[st
     dom = _read_json(pdir / "scripts" / "domains.json")
     if not dom.get("triage_domains") or not dom.get("blueprint_domains"):
         fails.append("COHERENCE|Missing or invalid `scripts/domains.json` SSOT.")
+    caps = dom.get("capabilities")
+    if not isinstance(caps, dict) or not caps:
+        fails.append("COHERENCE|Missing `capabilities` contract registry in `scripts/domains.json`.")
     v_checks = _introspect_verify_checks(pdir)
     if not v_checks:
         fails.append("COHERENCE|`verify_universal.py` has 0 `@verify_check` registrations.")
@@ -344,15 +347,8 @@ def run_coherence_check(repo: Path, *, local_only: bool = True, profile: dict[st
     fails.extend(fleet["fails"])
     warns.extend(fleet["warns"])
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    stats = {
-        "ssot": 7, "domains": len(dom.get("triage_domains") or {}) + len(dom.get("blueprint_domains") or {}),
-        "verify_checks": len(v_checks), "auto_checked": auto_res["checked"],
-        "auto_drifted": len(auto_res["drifted"]), "deprecated": len(deps), "fleet": fleet["status"],
-    }
-    return {
-        "ok": not fails, "elapsed_ms": elapsed_ms, "fails": fails, "warns": warns, "stats": stats,
-        "summary": f"COHERENCE|{'OK' if not fails else f'FAIL({len(fails)})'}|warn={len(warns)}|checks={len(v_checks)}|auto={auto_res['checked']}|ms={elapsed_ms}",
-    }
+    stats = {"ssot": 7, "domains": len(dom.get("triage_domains") or {}) + len(dom.get("blueprint_domains") or {}), "capabilities": len(caps) if isinstance(caps, dict) else 0, "verify_checks": len(v_checks), "auto_checked": auto_res["checked"], "auto_drifted": len(auto_res["drifted"]), "deprecated": len(deps), "fleet": fleet["status"]}
+    return {"ok": not fails, "elapsed_ms": elapsed_ms, "fails": fails, "warns": warns, "stats": stats, "summary": f"COHERENCE|{'OK' if not fails else f'FAIL({len(fails)})'}|warn={len(warns)}|checks={len(v_checks)}|auto={auto_res['checked']}|ms={elapsed_ms}"}
 
 
 def format_session_start_digest(repo: Path, profile: dict[str, Any] | None = None) -> str:

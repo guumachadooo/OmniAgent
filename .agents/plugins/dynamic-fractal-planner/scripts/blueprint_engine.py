@@ -542,7 +542,7 @@ QAS|Q2|<FILL:stimulus>|<FILL:env>|<FILL:response>|<FILL:numeric_bound+unit>|<FIL
 SPIKE|S1|<FILL:VoI=P(fail)*Blast>|<FILL:1-way unknown hypothesis>|<FILL:numeric pass_gate pre-H1>
 
 ## 6. Rolling-Wave DSM Graph
-DAG_POLICY|default_mode=seq|max_width_termux=2|max_width_local=4|barrier=epoch
+DAG_POLICY|default_mode=parallel|max_width_termux=0|max_width_local=0|barrier=epoch
 ### H1 Atomic Slices
 SLICE|W1|<FILL:owned scope>|<FILL:inputs->outputs>|<FILL:fitness_probe>
 SLICE_DAG|W1|deps=none|writes=<FILL:globs|RO>|reads=none|locks=none|tier=L2

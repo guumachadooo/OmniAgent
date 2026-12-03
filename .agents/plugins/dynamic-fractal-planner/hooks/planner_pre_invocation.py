@@ -271,6 +271,9 @@ def _run_pre_invocation_inner(t0: float) -> None:
             "hygiene_injected": False,
             "qa_gate_injected": False,
             "wave_orch_injected": False,
+            "manual_impl_subagents": 0,
+            "manual_impl_subagent_attempts": 0,
+            "workflows_run": 0,
             "plane2_audit_injected": False,
             "plugin_sync_injected": False,
             "btw_injected": False,
@@ -555,6 +558,28 @@ def _run_pre_invocation_inner(t0: float) -> None:
         if _append_within_budget(hyg_line):
             hook_state["hygiene_injected"] = True
 
+    # State-driven [WAVE_ORCH|MAX_PAR] cue (before BLUEPRINT_FIRST/LESSONS/QA_GATE)
+    if not eco_mode and not is_btw_short and not hook_state.get("wave_orch_injected"):
+        explicit_wave_mode = triage.get("wave_exec_mode") in ("parallel_max", "horizontal_cubicle")
+        wave_bp = None
+        try:
+            from capability_governor import (  # noqa: E402
+                detect_active_wave_blueprint,
+                format_wave_orch_cue,
+                record_capability_adoption,
+            )
+
+            if tier >= 2:
+                wave_bp = detect_active_wave_blueprint(repo, profile)
+            if (wave_bp is not None and tier >= 2) or explicit_wave_mode:
+                wo_line = format_wave_orch_cue(wave_bp, explicit_mode=explicit_wave_mode)
+                if wo_line and _append_within_budget(wo_line, session_key="wave_orch"):
+                    hook_state["wave_orch_injected"] = True
+                    if wave_bp:
+                        record_capability_adoption("wave_workflow", "eligible", detail=wave_bp["bp_id"])
+        except Exception:
+            pass
+
     # SOTA Blueprint directive (prioritized BEFORE QA_GATE / LENS; session-deduped)
     bp_fmt = str(triage.get("recommended_blueprint_format") or ("mini" if tier <= 1 else ("compact" if tier == 2 else "full")))
     if bp_fmt == "none":
@@ -634,19 +659,6 @@ def _run_pre_invocation_inner(t0: float) -> None:
         )
         if _append_within_budget(qa_line, session_key="qa_gate"):
             hook_state["qa_gate_injected"] = True
-
-    if (
-        triage.get("wave_exec_mode") in ("parallel_max", "horizontal_cubicle")
-        and not eco_mode
-        and not is_btw_short
-        and not hook_state.get("wave_orch_injected")
-    ):
-        wo_line = (
-            "[WAVE_ORCH|MAX_PAR] Run `plan_tool.py wave {schedule|fanout|stage1-3}` -> "
-            "flat 1-slice cubicles (`flash_lite`/`flash`, `[LEASE:]`, Termux<=2, 1-verify-owner, O(1) root ctx)."
-        )
-        if _append_within_budget(wo_line, session_key="wave_orch"):
-            hook_state["wave_orch_injected"] = True
 
     # Event-triggered Plane-2 Cold-Context pro[L3] Meta-Governance Auditor (<=4/wk, 0 chars when idle)
     if (

@@ -173,7 +173,7 @@ def parse_blueprint_waves(source: Path | str) -> dict[str, Any]:
     else:
         text, bp_id = str(source or ""), "BP_INLINE"
 
-    policy: dict[str, Any] = {"default_mode": "seq", "max_width_termux": 2, "max_width_local": 4, "barrier": "epoch"}
+    policy: dict[str, Any] = {"default_mode": "seq", "max_width_termux": 0, "max_width_local": 0, "barrier": "epoch"}
     waves, dag_records, in_h2, cur_wave = [], [], False, None
     for idx, raw_ln in enumerate(text.splitlines(), start=1):
         s = raw_ln.strip()
@@ -187,7 +187,7 @@ def parse_blueprint_waves(source: Path | str) -> dict[str, Any]:
                 policy["default_mode"] = pol["default_mode"]
             for k in ("max_width_termux", "max_width_local", "max_width"):
                 if pol.get(k, "").isdigit():
-                    policy[k] = max(1, int(pol[k]))
+                    policy[k] = max(0, int(pol[k]))
             if pol.get("barrier"):
                 policy["barrier"] = pol["barrier"]
         elif re.match(r"^#{2,4}\s+H2\+", s, re.I):
@@ -568,13 +568,11 @@ def _resolve_eff_width(
     wo_cfg = resolve_delegation_config(profile).get("wave_orchestration") or {}
     pol = policy or {}
     host_id = str(detect_host(repo).get("host_id") or "local-ide")
-    if is_termux_constrained(repo):
-        cap = int(pol.get("max_width_termux") or wo_cfg.get("max_width_termux") or 2)
-        return host_id, max(1, min(max_width or cap, cap, 2))
     if host_id == "ai-studio-cloud":
         return host_id, max(1, int(max_width or 1))
-    cap = int(pol.get("max_width_local") or wo_cfg.get("max_width_local") or 4)
-    return host_id, max(1, min(max_width or cap, 8))
+    key = "max_width_termux" if is_termux_constrained(repo) else "max_width_local"
+    cap = int(max_width) if max_width is not None else int(pol.get(key) or wo_cfg.get(key) or 0)
+    return host_id, (max(1, cap) if cap > 0 else 0)
 
 
 def _items_conflict(u: dict[str, Any], v: dict[str, Any]) -> bool:
@@ -656,7 +654,7 @@ def schedule_blueprint(
             u = next(x for x in ordered if x in unscheduled and all(d not in unscheduled for d in deps_map[x]))
             min_ep = 1 + max((epoch_of[d] for d in deps_map[u]), default=-1)
             for ek in range(min_ep, len(epoch_buckets)):
-                if len(epoch_buckets[ek]) < eff_width and not any(v in conflict_adj[u] for v in epoch_buckets[ek]):
+                if (eff_width <= 0 or len(epoch_buckets[ek]) < eff_width) and not any(v in conflict_adj[u] for v in epoch_buckets[ek]):
                     epoch_buckets[ek].append(u)
                     epoch_of[u] = ek
                     break
@@ -701,8 +699,7 @@ def _render_flat_workflow_script(schedule: dict[str, Any], repo: Path, out_path:
     art = str((artifact_dir or out.parent.parent).expanduser().resolve())
     plan_cli = str((_SCRIPTS_DIR / "plan_tool.py").resolve())
     host_id = str(schedule.get("host_id") or detect_host(r).get("host_id") or "local-ide")
-    raw_w = max(1, int(schedule.get("max_width") or 2))
-    max_conc = min(raw_w, 2) if is_termux_constrained(r) else raw_w
+    max_conc = int(schedule.get("max_width") or 0)
     barrier_probes = {ep["epoch_id"]: list(ep.get("barrier_probes") or []) for ep in (schedule.get("epochs") or [])}
     wf_sched = {
         **schedule,
@@ -727,7 +724,7 @@ RECEIPT_SCHEMA = {{"type": "object", "additionalProperties": False, "properties"
 
 def _compact_receipt(raw, sid):
     d = raw if isinstance(raw, dict) else {{}}
-    out = {{"slice_id": str(d.get("slice_id") or sid)[:64], "status": "ok" if d.get("status") == "ok" else "failed", "files_modified": [str(x)[:120] for x in (d.get("files_modified") or [])[:16]], "err": str(d.get("err") or "")[:160], "summary": str(d.get("summary") or "")[:160]}}
+    out = {{"slice_id": str(sid)[:64], "status": "ok" if d.get("status") == "ok" else "failed", "files_modified": [str(x)[:120] for x in (d.get("files_modified") or [])[:16]], "err": str(d.get("err") or "")[:160], "summary": str(d.get("summary") or "")[:160]}}
     while len(json.dumps(out, ensure_ascii=False)) > 600:
         if out["summary"]: out["summary"] = out["summary"][:-32]
         elif out["err"]: out["err"] = out["err"][:-32]
@@ -752,7 +749,10 @@ async def run_atomic_cubicle(ek, cubicle, nonce):
         return _compact_receipt({{"slice_id": cid, "status": "failed", "files_modified": [], "err": str(exc)}}, cid)
 
 async def run_bounded_parallel(items, fn, max_width=MAX_CONCURRENCY):
-    w, out = max(1, int(max_width or 1)), []
+    w = int(max_width or 0)
+    if w <= 0:
+        return list(await parallel(items, fn)) if items else []
+    out = []
     for i in range(0, len(items), w):
         out.extend(await parallel(items[i : i + w], fn))
     return out
@@ -1244,7 +1244,7 @@ def compile_fanout_schedule(
     buckets: list[list[dict[str, Any]]] = []
     for c in cubicles:
         for bk in buckets:
-            if len(bk) < eff_width and not any(_items_conflict(c, x) for x in bk):
+            if (eff_width <= 0 or len(bk) < eff_width) and not any(_items_conflict(c, x) for x in bk):
                 bk.append(c)
                 break
         else:
@@ -1303,7 +1303,9 @@ SCOUTS, SOLVERS = {repr(scouts)}, {repr(solvers)}
 STAGE1_SCHEMA, STAGE2_SCHEMA, STAGE3_SCHEMA = {repr(s1_schema)}, {repr(s2_schema)}, {repr(s3_schema)}
 
 async def run_bounded_parallel(items, fn, max_width=MAX_CONCURRENCY):
-    w, out = max(1, int(max_width or 1)), []
+    w = int(max_width or 0)
+    if w <= 0: return list(await parallel(items, fn)) if items else []
+    out = []
     for i in range(0, len(items), w): out.extend(await parallel(items[i : i + w], fn))
     return out
 

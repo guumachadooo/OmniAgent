@@ -5866,8 +5866,14 @@ class TestFractalParallelWaveOrchestration(unittest.TestCase):
 
             with _patched_env({"PLANNER_HOST_OVERRIDE": "antigravity-termux", "PLANNER_LEASE_DIR": str(repo / ".leases")}):
                 s_tmx = wave_scheduler.schedule_blueprint(bp, repo, mode="parallel")
-            self.assertEqual(s_tmx["max_width"], 2)
-            self.assertTrue(all(len(e["waves"]) <= 2 for e in s_tmx["epochs"]))
+                s_tmx_opt = wave_scheduler.schedule_blueprint(
+                    bp, repo, mode="parallel", profile={"delegation": {"wave_orchestration": {"max_width_termux": 2}}},
+                )
+            self.assertEqual(s_tmx["max_width"], 0)
+            self.assertLessEqual(s_tmx["total_epochs"], 3)
+            self.assertGreaterEqual(max(len(e["waves"]) for e in s_tmx["epochs"]), 3)
+            self.assertEqual(s_tmx_opt["max_width"], 2)
+            self.assertTrue(all(len(e["waves"]) <= 2 for e in s_tmx_opt["epochs"]))
 
     def test_emit_workflow_compile_and_subagent_prompts(self) -> None:
         import ast
@@ -8105,6 +8111,7 @@ class TestW58HorizontalCubicleOrchestration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             with _patched_env({"PLANNER_HOST_OVERRIDE": "antigravity-termux"}):
+                over2_src = 'items=[1,2,3,4]\nawait parallel(items, lambda x: agent("hi", schema={"type":"string"}, model="flash"))'
                 bad_cases = {
                     "missing_model": 'await agent("hi", schema={"type":"string"})',
                     "negated_pro": 'await agent("no security, FORBIDDEN: architecture", schema={"type":"string"}, model="pro")',
@@ -8112,12 +8119,18 @@ class TestW58HorizontalCubicleOrchestration(unittest.TestCase):
                     "eval_call": 'eval("1+1"); await agent("hi", schema={"type":"string"}, model="flash")',
                     "shell_true": 'import subprocess\nsubprocess.run("ls", shell=True)\nawait agent("hi", schema={"type":"string"}, model="flash")',
                     "os_system": 'import os\nos.system("id")\nawait agent("hi", schema={"type":"string"}, model="flash")',
-                    "termux_over_2": 'items=[1,2,3,4]\nawait parallel(items, lambda x: agent("hi", schema={"type":"string"}, model="flash"))',
                     "multihop_gather": 'import asyncio\ndef leaf(): return "git push origin master"\ndef wrap(): return leaf()\nawait asyncio.gather(agent(wrap(), schema={"type":"string"}, model="flash"))',
                 }
                 for name, src in bad_cases.items():
                     hit = pgd._check_run_workflow({"Script": src}, cfg, repo=repo)
                     self.assertIsNotNone(hit, f"Expected AST deny for {name}")
+                self.assertIsNone(pgd._check_run_workflow({"Script": over2_src}, cfg, repo=repo))
+
+                opt_cfg = copy.deepcopy(cfg)
+                opt_cfg["wave_orchestration"]["enforce_termux_width_guard"] = True
+                opt_cfg["wave_orchestration"]["max_width_termux"] = 2
+                hit_opt = pgd._check_run_workflow({"Script": over2_src}, opt_cfg, repo=repo)
+                self.assertIsNotNone(hit_opt, "Expected AST deny for opt-in Termux width guard")
 
                 good_src = "\n".join([
                     "import subprocess, sys",
@@ -8977,6 +8990,224 @@ class TestW66AiStudioAutoHooksAndPostflight(unittest.TestCase):
             self.assertEqual(gs_pass["status"], "PASS")
             self.assertEqual(gs_pass["fails"], [])
             self.assertTrue(gs_pass["last_auto_postflight_ok"])
+
+
+class TestCapabilityActivationRatchet(unittest.TestCase):
+    """Tests for W67 DFP Capability Activation & Adoption Ratchet."""
+
+    @staticmethod
+    def _write_test_bp(repo: Path, *, completed_waves: str = "none") -> Path:
+        bp_dir = repo / ".agents" / "docs" / "blueprints"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        bp_path = bp_dir / "BP_TEST_CAP.md"
+        bp_path.write_text(
+            "\n".join(
+                [
+                    "# Test Capability Blueprint",
+                    (
+                        "BP_META|id=BP_TEST_CAP|format=compact|domain_vec=software:1.0|"
+                        f"door=2-way|tier=T2|status=ACTIVE|h1_wave=W1|completed_waves={completed_waves}"
+                    ),
+                    "### H1 Atomic Slices",
+                    "SLICE|W1-A|Update a.py|a->done|python3 -m py_compile a.py",
+                    "SLICE|W1-B|Update b.py|b->done|python3 -m py_compile b.py",
+                    "SLICE_DAG|W1-A|deps=none|writes=a.py|tier=L2",
+                    "SLICE_DAG|W1-B|deps=none|writes=b.py|tier=L2",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return bp_path
+
+    def test_state_driven_wave_orch_cue_and_completed_wave_no_false_fire(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as art1, tempfile.TemporaryDirectory() as art2:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True, exist_ok=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            self._write_test_bp(repo, completed_waves="none")
+            prompt = "Refactor multiple modules across scripts and hooks and run full verification"
+
+            rc, err, res = run_hook(
+                "planner_pre_invocation.py",
+                {
+                    "workspacePaths": [str(repo)],
+                    "artifactDirectoryPath": art1,
+                    "lastUserInput": prompt,
+                    "invocationNum": 1,
+                },
+            )
+            self.assertEqual(rc, 0, err)
+            steps = res.get("injectSteps") or []
+            self.assertTrue(steps, res)
+            msg = str(((steps[0].get("systemMessage") or {}).get("systemMessage")) or "")
+            self.assertIn("[WAVE_ORCH|MAX_PAR]", msg)
+            self.assertIn("BP_TEST_CAP", msg)
+            self.assertIn("plan_tool.py wave schedule", msg)
+            self.assertIn("--emit-workflow /tmp/wave_bp_test_cap.py", msg)
+            self.assertLessEqual(len(msg), 1250)
+
+            self._write_test_bp(repo, completed_waves="W1")
+            rc2, err2, res2 = run_hook(
+                "planner_pre_invocation.py",
+                {
+                    "workspacePaths": [str(repo)],
+                    "artifactDirectoryPath": art2,
+                    "lastUserInput": prompt,
+                    "invocationNum": 1,
+                },
+            )
+            self.assertEqual(rc2, 0, err2)
+            steps2 = res2.get("injectSteps") or []
+            msg2 = str(((steps2[0].get("systemMessage") or {}).get("systemMessage")) if steps2 else "")
+            self.assertNotIn("[WAVE_ORCH|MAX_PAR]", msg2)
+
+    def test_manual_impl_subagent_redirect_exemptions_and_post_workflow_allow(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as art:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True, exist_ok=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "planner_mode": "lean"}),
+                encoding="utf-8",
+            )
+            self._write_test_bp(repo, completed_waves="none")
+
+            def _sub(args: dict[str, Any]) -> dict[str, Any]:
+                rc, err, out = run_hook(
+                    "planner_guard_delegation.py",
+                    {
+                        "workspacePaths": [str(repo)],
+                        "artifactDirectoryPath": art,
+                        "toolCall": {"name": "invoke_subagent", "args": args},
+                    },
+                )
+                self.assertEqual(rc, 0, err)
+                return out
+
+            first = _sub({"TypeName": "self", "Model": "flash", "Role": "Impl Worker 1", "Prompt": "Edit a.py"})
+            self.assertEqual(first.get("decision"), "allow", first)
+
+            second = _sub({"TypeName": "self", "Model": "flash", "Role": "Impl Worker 2", "Prompt": "Edit b.py"})
+            self.assertEqual(second.get("decision"), "deny", second)
+            self.assertIn("DENY|use_wave_workflow", str(second.get("reason") or ""))
+
+            res_research = _sub({"TypeName": "research", "Model": "flash", "Role": "Codebase Researcher", "Prompt": "Read files"})
+            self.assertEqual(res_research.get("decision"), "allow", res_research)
+
+            res_destroyer = _sub(
+                {"TypeName": "self", "Model": "flash", "Role": "Cold-Context Destroyer", "Prompt": "Adversarial QA gate review"}
+            )
+            self.assertEqual(res_destroyer.get("decision"), "allow", res_destroyer)
+
+            res_optout = _sub(
+                {"TypeName": "self", "Model": "flash", "Role": "Impl Worker 2", "Prompt": "[MANUAL_SLICE] Edit b.py"}
+            )
+            self.assertEqual(res_optout.get("decision"), "allow", res_optout)
+
+            rc_wf, err_wf, _ = run_hook(
+                "planner_post_tool.py",
+                {
+                    "workspacePaths": [str(repo)],
+                    "artifactDirectoryPath": art,
+                    "toolCall": {"name": "run_workflow", "args": {"Description": "Run wave"}},
+                },
+            )
+            self.assertEqual(rc_wf, 0, err_wf)
+
+            after_wf = _sub({"TypeName": "self", "Model": "flash", "Role": "Impl Worker 2", "Prompt": "Edit b.py"})
+            self.assertEqual(after_wf.get("decision"), "allow", after_wf)
+
+    def test_adoption_drift_warning_in_gov_audit_and_clears_on_used(self) -> None:
+        import coherence_engine  # noqa: E402
+        import meta_governance  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True, exist_ok=True)
+            live_pver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "plugin_version": live_pver}),
+                encoding="utf-8",
+            )
+            coherence_engine.sync_coherence(repo, docs=False, hub=True, local_only=True)
+
+            metrics_p = repo / ".metrics.jsonl"
+            now_ts = int(time.time())
+            elig_rows = [
+                json.dumps({"ts": now_ts, "ev": "adoption_obs", "cap": "wave_workflow", "outcome": "eligible", "detail": "BP_DEMO"})
+                for _ in range(3)
+            ]
+            metrics_p.write_text("\n".join(elig_rows) + "\n", encoding="utf-8")
+
+            audit_drift = meta_governance.run_gov_audit(repo, metrics_file=metrics_p)
+            self.assertTrue(
+                any("ADOPTION_DRIFT|wave_workflow|" in w for w in audit_drift["warns"]),
+                audit_drift["warns"],
+            )
+
+            used_rows = [
+                json.dumps({"ts": now_ts + 1, "ev": "adoption_obs", "cap": "wave_workflow", "outcome": "used", "detail": "BP_DEMO"})
+                for _ in range(2)
+            ]
+            metrics_p.write_text("\n".join(elig_rows + used_rows) + "\n", encoding="utf-8")
+
+            audit_ok = meta_governance.run_gov_audit(repo, metrics_file=metrics_p)
+            self.assertFalse(
+                any("ADOPTION_DRIFT|wave_workflow|" in w for w in audit_ok["warns"]),
+                audit_ok["warns"],
+            )
+
+    def test_audit_capability_contracts_real_and_prose_only_failure(self) -> None:
+        import capability_governor  # noqa: E402
+
+        real_res = capability_governor.audit_capability_contracts(PLUGIN_ROOT)
+        self.assertTrue(real_res["ok"], real_res)
+        self.assertEqual(real_res["fails"], [])
+        self.assertGreaterEqual(real_res["count"], 5)
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_plugin = Path(td)
+            (bad_plugin / "scripts").mkdir(parents=True)
+            (bad_plugin / "hooks").mkdir(parents=True)
+            (bad_plugin / "plugin.json").write_text(json.dumps({"name": "bad", "version": "1.0.0"}), encoding="utf-8")
+            (bad_plugin / "hooks" / "h.py").write_text("# stub\n", encoding="utf-8")
+            (bad_plugin / "scripts" / "domains.json").write_text(
+                json.dumps(
+                    {
+                        "capabilities": {
+                            "bad_cap": {
+                                "trigger_kind": "prose_only",
+                                "activation_hook": "hooks/h.py",
+                                "legacy_guard": "",
+                                "telemetry_event": "adoption_obs",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_res = capability_governor.audit_capability_contracts(bad_plugin)
+            self.assertFalse(bad_res["ok"], bad_res)
+            self.assertTrue(any("prose_only" in f for f in bad_res["fails"]), bad_res["fails"])
+
+    def test_emitted_workflow_receipt_pins_cubicle_sid(self) -> None:
+        import wave_scheduler  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as art:
+            repo = Path(td)
+            self._write_test_bp(repo, completed_waves="none")
+            bp_p = repo / ".agents" / "docs" / "blueprints" / "BP_TEST_CAP.md"
+            sch = wave_scheduler.schedule_blueprint(bp_p, repo, mode="parallel")
+            wf_p = wave_scheduler.emit_workflow_script(sch, bp_p, repo, Path(art) / "scratch" / "wf.py", artifact_dir=Path(art))
+            src = wf_p.read_text(encoding="utf-8")
+            fn_src = src.split("def _compact_receipt", 1)[1].split("\ndef ", 1)[0]
+            ns: dict[str, Any] = {"json": json}
+            exec("def _compact_receipt" + fn_src, ns)
+            pinned = ns["_compact_receipt"]({"slice_id": "W1", "status": "ok", "files_modified": ["a.py"], "err": ""}, "W1.c1")
+            self.assertEqual(pinned["slice_id"], "W1.c1")
 
 
 def _stamp_plugin_tests_passed() -> None:

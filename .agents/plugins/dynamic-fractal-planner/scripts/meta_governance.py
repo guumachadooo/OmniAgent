@@ -78,6 +78,7 @@ VERIFY_CHECK_TIERS: dict[str, str] = {
     "forward_wiring": "T1",
     "fitness_rules": "T1",
     "token_overhead_budget": "T1",
+    "capability_activation_contracts": "T1",
     # T2: Heuristic / Style / Weight Rules
     "diff_rules": "T2",
     "orphan_calls": "T2",
@@ -103,6 +104,7 @@ GUARD_RULE_TIERS: dict[str, str] = {
     "workflow_direct_heavy_subprocess": "T0",
     "workflow_unbounded_parallel": "T1",
     "flat_cubicle_no_nest": "T1",
+    "use_wave_workflow": "T1",
     "blast_radius_guard": "T2",
     "read_budget_guard": "T2",
     "polling_guard": "T2",
@@ -784,13 +786,23 @@ def run_gov_audit(
     # 8. Plane-2 trigger & weekly budget snapshot
     plane2 = evaluate_plane2_trigger(repo, profile=prof, metrics_file=metrics_p, diag_file=diag_file)
 
+    # 9. Capability Activation & Adoption Drift Ratchet
+    import capability_governor  # noqa: E402
+
+    cap_adoption = capability_governor.summarize_capability_adoption(metrics_p, repo)
+    for u in cap_adoption.get("underused") or []:
+        warns.append(
+            f"ADOPTION_DRIFT|{u['cap']}|eligible={u['eligible']}|used={u['used']}|bypassed={u['bypassed']}|rate={u['rate']:.2f}"
+        )
+
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
     status = "OK" if not fails else f"FAIL({len(fails)})"
     summary = (
         f"GOV_AUDIT|{status}|t0_canary={canary['caught']}/{canary['total']}({canary['kill_rate']:.2f})"
         f"|t0_pruned={t0_pruned}|tiers=T0:{tier_counts['T0']},T1:{tier_counts['T1']},T2:{tier_counts['T2']}"
         f"|anchors={anchors['total_anchors']}(drifted={anchors['drifted_count']})"
-        f"|doc_tok={doc_tok}|proposals={len(proposals)}|p2={plane2['used_7d']}/{plane2['max_per_week']}|ms={elapsed_ms}"
+        f"|doc_tok={doc_tok}|proposals={len(proposals)}|p2={plane2['used_7d']}/{plane2['max_per_week']}"
+        f"|caps={cap_adoption['registered']}(drift={len(cap_adoption['underused'])})|ms={elapsed_ms}"
     )
     return {
         "ok": not fails,
@@ -806,6 +818,7 @@ def run_gov_audit(
         "wontfix": wontfix_rows,
         "token_audit": tok_res,
         "plane2": plane2,
+        "capability_adoption": cap_adoption,
         "fails": fails,
         "warns": warns,
         "summary": summary,

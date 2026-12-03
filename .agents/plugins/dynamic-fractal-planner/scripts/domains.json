@@ -262,5 +262,47 @@
       ],
       "probe_hint": "KPI / cost-per-unit threshold gate + Wave-0 VoI validation"
     }
+  },
+  "capabilities": {
+    "wave_workflow": {
+      "trigger_kind": "state_hook",
+      "activation_hook": "hooks/planner_pre_invocation.py",
+      "legacy_guard": "use_wave_workflow",
+      "telemetry_event": "adoption_obs",
+      "min_adoption_rate": 0.5,
+      "owner": "dfp"
+    },
+    "blueprint_first": {
+      "trigger_kind": "pre_tool_guard",
+      "activation_hook": "hooks/planner_guard_files.py",
+      "legacy_guard": "blueprint_first_gate",
+      "telemetry_event": "blueprint_first_gate",
+      "min_adoption_rate": 0.7,
+      "owner": "dfp"
+    },
+    "qa_destroyer": {
+      "trigger_kind": "state_hook",
+      "activation_hook": "hooks/planner_pre_invocation.py",
+      "legacy_guard": "qa_gate_stop",
+      "telemetry_event": "adoption_obs",
+      "min_adoption_rate": 0.5,
+      "owner": "dfp"
+    },
+    "sub_subagent": {
+      "trigger_kind": "pre_tool_guard",
+      "activation_hook": "hooks/planner_guard_delegation.py",
+      "legacy_guard": "flat_cubicle_no_nest",
+      "telemetry_event": "adoption_obs",
+      "min_adoption_rate": 0.2,
+      "owner": "dfp"
+    },
+    "coherence_sync": {
+      "trigger_kind": "verify_check",
+      "activation_hook": "scripts/coherence_engine.py",
+      "legacy_guard": "",
+      "telemetry_event": "adoption_obs",
+      "min_adoption_rate": 0.8,
+      "owner": "dfp"
+    }
   }
 }

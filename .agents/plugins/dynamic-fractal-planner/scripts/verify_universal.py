@@ -1088,6 +1088,22 @@ def check_token_overhead_budget(
     )
 
 
+def check_capability_activation_contracts(
+    repo: Path,
+    profile: dict[str, Any],
+    fails: list[str],
+    warns: list[str],
+) -> None:
+    """Audit declarative capability activation contracts (`scripts/domains.json['capabilities']`)."""
+    try:
+        import capability_governor  # noqa: E402
+    except Exception:
+        return
+    res = capability_governor.audit_capability_contracts(repo)
+    fails.extend(res.get("fails") or [])
+    warns.extend(res.get("warns") or [])
+
+
 VERIFY_CHECKS: list[dict[str, Any]] = []
 
 
@@ -1251,6 +1267,11 @@ def _vc_meta_gov_t0_anchors(ctx: dict[str, Any]) -> None:
 @verify_check("token_overhead_budget", scope="static", cost_ms=25)
 def _vc_token_overhead_budget(ctx: dict[str, Any]) -> None:
     check_token_overhead_budget(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], scan_all=ctx["scan_all"])
+
+
+@verify_check("capability_activation_contracts", scope="static", cost_ms=10)
+def _vc_capability_activation_contracts(ctx: dict[str, Any]) -> None:
+    check_capability_activation_contracts(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
 
 
 def run_static_checks(

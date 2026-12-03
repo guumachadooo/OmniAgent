@@ -175,6 +175,7 @@ def _check_invoke_subagent(
     cfg: dict[str, Any],
     payload: dict[str, Any] | None = None,
     repo: Path | None = None,
+    profile: dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     if _is_flat_cubicle(payload, repo):
         return (
@@ -235,6 +236,32 @@ def _check_invoke_subagent(
                 "DENY|prefer_cheap_models: trivial `research` on `pro` -> use `flash_lite`/`flash` or tag `[L3]` / complex domain.",
                 "DENY:research_pro",
             )
+
+    if payload is not None and repo is not None:
+        try:
+            _ensure_paths()
+            conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+            from wave_scheduler import is_parallel_wave_worker  # noqa: E402
+
+            if not (conv_id and is_parallel_wave_worker(repo, conv_id)):
+                import capability_governor  # noqa: E402
+                from planner_state import get_paths, load_json, load_project_profile, save_json  # noqa: E402
+
+                prof = profile if profile is not None else load_project_profile(repo)
+                _, _, _, hook_file = get_paths(payload)
+                hook_state = load_json(hook_file)
+                hit = capability_governor.evaluate_manual_subagent_redirect(repo, args, cfg, hook_state, profile=prof)
+                if hit:
+                    return hit
+                if (
+                    not capability_governor.has_manual_slice_optout(args)
+                    and capability_governor.is_impl_subagent_call(args, cfg)
+                    and capability_governor.detect_active_wave_blueprint(repo, profile=prof)
+                ):
+                    hook_state["manual_impl_subagent_attempts"] = int(hook_state.get("manual_impl_subagent_attempts") or 0) + 1
+                    save_json(hook_file, hook_state)
+        except Exception:
+            pass
 
     return None
 
@@ -361,6 +388,9 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
         self.script_src = script_src
         self.cfg = cfg
         self.repo = repo
+        wo_cfg = cfg.get("wave_orchestration") if isinstance(cfg, dict) and isinstance(cfg.get("wave_orchestration"), dict) else {}
+        self.enforce_termux_width = bool(wo_cfg.get("enforce_termux_width_guard", False))
+        self.termux_max_width = max(0, int(wo_cfg.get("max_width_termux") or 0))
         self.parents: dict[ast.AST, ast.AST] = {}
         self.aliases: dict[str, str] = {}
         self.func_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
@@ -1254,6 +1284,7 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
         return None
 
     def _is_bounded_width(self, expr: ast.AST, fn_name: str | None) -> bool:
+        max_w = self.termux_max_width if self.termux_max_width > 0 else 2
         envs = self._collect_binding_envs(expr, fn_name)
         for b in envs:
             vals = self._eval_variants(expr, fn_name, b)
@@ -1261,10 +1292,10 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
                 return False
             for v in vals:
                 if isinstance(v, _BoundedInt):
-                    if not (1 <= v.upper <= 2):
+                    if not (1 <= v.upper <= max_w):
                         return False
                 elif isinstance(v, int) and not isinstance(v, bool):
-                    if not (1 <= v <= 2):
+                    if not (1 <= v <= max_w):
                         return False
                 else:
                     return False
@@ -1365,14 +1396,17 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
         )
 
     def _audit_termux_parallel_width(self) -> tuple[str, str] | None:
+        if not self.enforce_termux_width or self.termux_max_width <= 0:
+            return None
         if not _is_termux_constrained(self.repo):
             return None
+        max_w = self.termux_max_width
         for call, fn_name in self.all_calls:
             if self._callee_name(call.func, fn_name) != "parallel":
                 continue
             if call.keywords:
                 return (
-                    "DENY|workflow_unbounded_parallel: Termux PPK forbids keyword args on `parallel(...)`.",
+                    "DENY|workflow_unbounded_parallel: Termux width guard forbids keyword args on `parallel(...)`.",
                     "DENY:workflow_unbounded_parallel",
                 )
             if not call.args:
@@ -1387,7 +1421,7 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
                 elif self._static_seq_len(call.args[1], fn_name) is None:
                     slen = self._static_seq_len(call.args[0], fn_name)
                     if slen is not None:
-                        if slen <= 2:
+                        if slen <= max_w:
                             literal_ok = True
                         else:
                             explicit_over = True
@@ -1398,7 +1432,7 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
                 target = a0.value if isinstance(a0, ast.Starred) else a0
                 slen = self._static_seq_len(target, fn_name)
                 if slen is not None:
-                    if slen <= 2:
+                    if slen <= max_w:
                         literal_ok = True
                     else:
                         explicit_over = True
@@ -1407,7 +1441,7 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
                         literal_ok = True
             if explicit_over or (not literal_ok and not self._has_bounded_chunking_context(call, fn_name)):
                 return (
-                    "DENY|workflow_unbounded_parallel: Termux PPK requires `parallel(...)` literal len <= 2 or bounded chunking (`max_width <= 2` / `Semaphore(<=2)`).",
+                    f"DENY|workflow_unbounded_parallel: Opt-in width guard requires `parallel(...)` literal len <= {max_w} or bounded chunking (`max_width <= {max_w}`).",
                     "DENY:workflow_unbounded_parallel",
                 )
         return None
@@ -1481,7 +1515,7 @@ def main() -> None:
 
         hit: tuple[str, str] | None = None
         if name == "invoke_subagent":
-            hit = _check_invoke_subagent(args, cfg, payload=payload, repo=repo)
+            hit = _check_invoke_subagent(args, cfg, payload=payload, repo=repo, profile=profile)
         elif name == "define_subagent":
             hit = _check_define_subagent(args, cfg)
         elif name == "swarm":
