@@ -1,8 +1,8 @@
 {
   "name": "dynamic-fractal-planner",
   "displayName": "Dynamic Fractal Planner",
-  "version": "2.28.2",
-  "description": "v5 quota-efficient lean/strict adaptive planning, Capability Activation & Adoption Ratchet (`capability_governor.py`: state-driven `[WAVE_ORCH]` cues, `DENY|use_wave_workflow` redirect on 2nd manual impl subagent, `adoption_obs` in `gov-audit`, `@verify_check('capability_activation_contracts')`), Unlimited DAG-Bound Flat Subagent Orchestration (`wave_scheduler.py`: `0` cap unless opt-in, `sid`-pinned receipts, `_WorkflowAstAuditor` T0 heavy-op ban, `1-verify-owner`), AI Studio Zero-Opt-In Auto-Hooks & Auto-Postflight (`aistudio_shell_shims.py`, `hookless_compat.py:run_auto_gate`, `10/10` `T0` canary), AI Studio Structural Parity v2 (`aistudio_guard_core.py`), Zero-Accumulation Token-Tax Auto-Governor (`token_governor.py`), Multi-Domain Compounding Learner (`BL|UI|ARCH|DSP|AI`), Monolith Ratchet & declarative `fitness_rules`, Reflexive Meta-Governance (`meta_governance.py`), Zero-Static Coherence Engine (`coherence_engine.py`), Adversarial QA Gate (`qa_gate.py`), Blueprint Architecture v2, multi-host framework, & dual-scope self-evolution.",
+  "version": "2.28.3",
+  "description": "v5 quota-efficient lean/strict adaptive planning, Converging QA Destroyer + Fixer Loop (`qa_gate.py`: `qa prompt --round`, `qa fix-prompt`, `VERDICT:` loop), Capability Activation & Adoption Ratchet (`capability_governor.py`), Unlimited DAG-Bound Flat Subagent Orchestration (`wave_scheduler.py`), AI Studio Zero-Opt-In Auto-Hooks & Auto-Postflight (`aistudio_shell_shims.py`, `hookless_compat.py:run_auto_gate`, `10/10` `T0` canary), AI Studio Structural Parity v2 (`aistudio_guard_core.py`), Zero-Accumulation Token-Tax Auto-Governor (`token_governor.py`), Multi-Domain Compounding Learner (`BL|UI|ARCH|DSP|AI`), Monolith Ratchet & declarative `fitness_rules`, Reflexive Meta-Governance (`meta_governance.py`), Zero-Static Coherence Engine (`coherence_engine.py`), Blueprint Architecture v2, multi-host framework, & dual-scope self-evolution.",
   "author": {
     "name": "guumachadooo"
   },

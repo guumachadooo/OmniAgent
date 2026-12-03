@@ -10,8 +10,8 @@ description: >-
 
 Scripts (`~/.gemini/config/plugins/dynamic-fractal-planner/scripts/`): `plan_tool.py` | `coherence_engine.py` | `meta_governance.py` | `fitness_ratchet.py` | `blueprint_engine.py` | `wave_scheduler.py` | `verify_universal.py` | `log_digest.py` | `repo_map.py`
 
-<!--AUTO:START:dfp-cli-domains:sha256=2bf4cf09c9e3-->
-AUTO_SSOT|plugin=v2.28.2|triage_domains=agent-infra,api-backend,build-ci,core-logic,plugin-self,runtime-infra,tests-qa,ui-frontend|verify_checks=23
+<!--AUTO:START:dfp-cli-domains:sha256=e983647bebe9-->
+AUTO_SSOT|plugin=v2.28.3|triage_domains=agent-infra,api-backend,build-ci,core-logic,plugin-self,runtime-infra,tests-qa,ui-frontend|verify_checks=23
 AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module|expand-step|start|done|req-verify|pause|status|next|audit|finish|handoff|recon|undo-turn|stats|diagnostics|model-mode|evolve|learn|live-diag|blueprint|wave|qa|coherence|token-audit|closeout|host-classify|preflight|postflight|shims|map|read|exec|host-boot|host-status|host-audit`
 <!--AUTO:END:dfp-cli-domains-->
 
@@ -46,3 +46,6 @@ AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module
   - `L1-L2 (routine)` -> `flash` / `gemini-*-medium` (`gemini-4-hydrogen-medium` on `swarm` non-complex slices w/ `allow_medium_tier:true`; audits, multi-file impl, unit tests, static verify)
   - `L3 (complex)` -> `pro` (arch, DSP/physics, concurrency/races, SOTA preflight; tag `[L3]` on `research`)
   - Exempt: `image-generator`; explicit `Model` required (`!omit`, `!unannotated inherit`).
+
+## Adversarial QA (Converging Loop)
+- On `adversarial_qa.enabled:true`, prefer `plan_tool.py qa emit-loop --out <path> [--verify-cmd <cmd> ...] [--final-cmd <cmd> ...] [--max-rounds 3]` -> execute via `run_workflow` completely off-coordinator (Phase 1 `Verify Runner`/`Verify Fixer` `flash` max 2 repairs -> Phase 2 `r=1..max_rounds` `Destroyer[pro L3]` via `qa prompt` -> break on `PASS&&CRIT==0&&HIGH==0`, else `qa fix-prompt` -> `Fixer[flash]` -> `Verify Runner` max 1 repair -> Phase 3 `Final Verify Gate` `flash` 1 fixer+retry -> `QA_LOOP_DONE|...`); or drive `qa prompt --round` / `qa fix-prompt` directly (`CRIT==0 && HIGH==0`, 0 inline coordinator fixes, 1-bug=1-test contracts + `qa gate`).

@@ -5,8 +5,8 @@ Part of `dynamic-fractal-planner` (`v2.20.0+`). Pure Python stdlib (zero externa
 Provides:
 1. Frozen "1 bug = 1 permanent automated test first" regression contract schema & offline verifier.
 2. Blocking QA Gate verdict evaluator (`CRITICAL=0, HIGH=0, GEOM=0, EXIT_CRASH_NEW=0, P95<=12ms, CONTRACTS=0`).
-3. Isolated Cold-Context Adversarial QA subagent prompt builder (zero builder rationale / chat leakage).
-4. CLI (`plan_tool.py qa {status|verify-contracts|gate|prompt|add-contract}`).
+3. Isolated Cold-Context Adversarial QA subagent prompt builder + converging Fixer loop (zero builder rationale / chat leakage).
+4. CLI (`plan_tool.py qa {status|verify-contracts|gate|prompt|fix-prompt|emit-loop|add-contract}`).
 """
 
 from __future__ import annotations
@@ -427,20 +427,27 @@ def evaluate_qa_gate(
 
 
 def build_cold_context_qa_prompt(
-    goal: str,
+    goal: str | Path = "",
     changed_files: list[str] | None = None,
     acceptance_criteria: list[str] | None = None,
     profile: dict[str, Any] | None = None,
     contracts_count: int = 0,
+    round_num: int = 1,
+    max_rounds: int = 3,
 ) -> dict[str, Any]:
     """Generate a strictly isolated Cold-Context Adversarial QA Destroyer prompt.
 
     Deliberately excludes builder rationale, chat history, or self-justification to eliminate
     author confirmation bias. Provides ONLY acceptance criteria, changed paths, frozen contract
-    commands, and blocking gate thresholds.
+    commands, blocking gate thresholds, and converging multi-round verdict protocol.
     """
     cfg = resolve_adversarial_qa_config(profile)
-    clean_goal = str(goal or "").strip() or "Verify changed product flows without regressions."
+    r_num = max(1, int(round_num))
+    m_rounds = max(r_num, int(max_rounds))
+    if isinstance(goal, Path):
+        clean_goal = f"Verify workspace `{goal.name}` changes without regressions."
+    else:
+        clean_goal = str(goal or "").strip() or "Verify changed product flows without regressions."
     files = [str(f).replace("\\", "/").strip() for f in (changed_files or []) if str(f).strip()]
     acc = [str(a).strip() for a in (acceptance_criteria or []) if str(a).strip()]
     gate_cmd = str(cfg.get("gate_command") or "").strip()
@@ -457,7 +464,7 @@ def build_cold_context_qa_prompt(
     )
 
     lines = [
-        "ROLE: COLD_CONTEXT_ADVERSARIAL_QA_DESTROYER (fresh 1-shot isolated subagent; zero builder context).",
+        f"ROLE: COLD_CONTEXT_ADVERSARIAL_QA_DESTROYER (Round {r_num}/{m_rounds}; fresh 1-shot isolated subagent; zero builder context).",
         "MANDATE: Assume hidden defects exist. Never trust builder summaries; prove everything via deterministic tools & evidence.",
         f"TARGET_SPEC: {clean_goal}",
     ]
@@ -475,18 +482,317 @@ def build_cold_context_qa_prompt(
         lines.append(f"EXEC_GATE_CMD: `{gate_cmd}`")
     lines.append(f"BLOCKING_THRESHOLDS: {thresh_str}")
     lines.append(
-        "OUTPUT_FORMAT (<=20L): Line 1 MUST be exact `QA_GATE|VERDICT=PASS|FAIL|CRIT=..|HIGH=..|GEOM=..|EXIT_CRASH_NEW=..|P95=..ms|CONTRACTS=..`; "
-        "follow with compact repro lines ONLY for failures (`[SEV] category @ file/vector -> exact repro`)."
+        "OUTPUT_FORMAT (<=20L): Line 1 MUST be exact `VERDICT: PASS|FAIL | CRIT=<n> HIGH=<n> MED=<n>` "
+        "followed by `QA_GATE|VERDICT=PASS|FAIL|CRIT=..|HIGH=..|GEOM=..|EXIT_CRASH_NEW=..|P95=..ms|CONTRACTS=..`; "
+        "append compact repro lines ONLY for failures (`[SEV] category @ file/vector -> exact repro`)."
+    )
+    lines.append(
+        f"CONVERGENCE_LOOP (Round {r_num}/{m_rounds}): ANY `CRIT > 0` or `HIGH > 0` causes FAIL -> "
+        "coordinator spawns a fresh `flash` Fixer subagent (`qa fix-prompt`) -> coordinator spawns a NEW fresh "
+        f"Cold-Context Destroyer round (`round_num + 1`) until `CRIT == 0 && HIGH == 0` (up to `max_rounds={m_rounds}`). "
+        "Zero inline coordinator edits."
     )
     return {
         "isolated": True,
         "stripBuilderHistory": True,
+        "round": r_num,
+        "maxRounds": m_rounds,
         "recommendedModelTier": model_tier,
         "thresholds": thresh_str,
         "gateCommand": gate_cmd,
         "contractsFile": contracts_file,
         "prompt": "\n".join(lines),
     }
+
+
+def build_qa_fixer_prompt(
+    findings_text: str,
+    scope_files: list[str] | None = None,
+    round_num: int = 1,
+) -> dict[str, Any]:
+    """Generate a bounded `[MANUAL_SLICE]` `flash` Fixer subagent prompt for QA Destroyer findings."""
+    r_num = max(1, int(round_num))
+    clean_findings = str(findings_text or "").strip() or "No findings provided."
+    files = [str(f).replace("\\", "/").strip() for f in (scope_files or []) if str(f).strip()]
+    lines = [
+        f"[MANUAL_SLICE] ROLE: QA_FIXER_SUBAGENT (Round {r_num}; Model=flash; bounded scoped slice).",
+        "MANDATE: Fix EVERY listed CRIT and HIGH finding cleanly at root cause (no workarounds or silent suppression).",
+        "NO_WEAKENING: FORBIDDEN: weakening, skipping, deleting, or relaxing any test assertion, regression contract, or QA threshold.",
+        "REGRESSION_COVERAGE: Add/update permanent automated regression test(s) & frozen contract(s) (`1-bug=1-test-first`) for every fixed defect.",
+        "COORDINATOR_DIET: Keep main coordinator thin (zero inline coordinator edits); reply <=20L symbolic EN w/ fixed IDs, test refs, & touched paths.",
+        "VERIFY_DISCIPLINE: Run ONLY targeted tests for touched scope; avoid heavy full-suite commands unless explicitly owned (`1-verify-owner`).",
+    ]
+    if files:
+        lines.append("SCOPE_FILES: " + ", ".join(files[:30]))
+    lines.append("FINDINGS:")
+    lines.append(clean_findings)
+    return {
+        "prompt": "\n".join(lines),
+        "round": r_num,
+        "scope_files": files,
+        "recommendedModelTier": "flash",
+    }
+
+
+def _default_qa_loop_cmds(repo: Path, profile: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Resolve sensible default verify and final-gate commands for a repository."""
+    embedded_verify = repo / ".agents" / "plugins" / "dynamic-fractal-planner" / "scripts" / "verify_universal.py"
+    verify_script = (
+        ".agents/plugins/dynamic-fractal-planner/scripts/verify_universal.py"
+        if embedded_verify.is_file()
+        else str((SCRIPTS_DIR / "verify_universal.py").resolve())
+    )
+    verify_cmds = [f"python3 -B {verify_script} --git-stat"]
+    cfg = resolve_adversarial_qa_config(profile)
+    gate_cmd = str(cfg.get("gate_command") or "").strip()
+    final_cmds = list(verify_cmds)
+    if gate_cmd and gate_cmd not in final_cmds:
+        final_cmds.append(gate_cmd)
+    return verify_cmds, final_cmds
+
+
+def emit_converging_qa_workflow(
+    repo_root: Path | str,
+    out_path: Path | str,
+    verify_cmds: list[str] | tuple[str, ...] | None = None,
+    final_cmds: list[str] | tuple[str, ...] | None = None,
+    max_rounds: int = 3,
+    *,
+    goal: str = "",
+    scope_files: list[str] | None = None,
+    acceptance_criteria: list[str] | None = None,
+    artifact_dir: Path | str | None = None,
+) -> Path:
+    """Emit a `_WorkflowAstAuditor`-clean `run_workflow` script executing the converging QA loop off-coordinator."""
+    repo = Path(repo_root).expanduser().resolve()
+    out = Path(out_path).expanduser()
+    if not out.is_absolute():
+        out = (repo / out).resolve()
+    else:
+        out = out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    profile = load_project_profile(repo)
+    def_verify, def_final = _default_qa_loop_cmds(repo, profile)
+    v_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()] or def_verify
+    f_cmds = [str(c).strip() for c in (final_cmds or []) if str(c).strip()] or def_final
+    m_rounds = max(1, int(max_rounds))
+    clean_goal = str(goal or "").strip() or "Verify workspace changes without regressions."
+    clean_scope = [str(f).replace("\\", "/").strip() for f in (scope_files or []) if str(f).strip()]
+    clean_acc = [str(a).strip() for a in (acceptance_criteria or []) if str(a).strip()]
+    plan_cli = str((SCRIPTS_DIR / "plan_tool.py").resolve())
+    art_default = str(Path(artifact_dir).expanduser().resolve()) if artifact_dir else str(out.parent)
+
+    extra_prompt_toks: list[str] = []
+    if clean_scope:
+        extra_prompt_toks.append("--files")
+        extra_prompt_toks.extend(clean_scope)
+    for acc_item in clean_acc:
+        extra_prompt_toks.append("--acceptance")
+        extra_prompt_toks.append(acc_item)
+    extra_prompt_args_src = (", " + ", ".join(repr(t) for t in extra_prompt_toks)) if extra_prompt_toks else ""
+
+    script = f'''#!/usr/bin/env python3
+"""Auto-generated Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`)."""
+import json, os, pathlib, subprocess, sys, tempfile
+
+REPO_ROOT = {json.dumps(str(repo))}
+PLAN_CLI = {json.dumps(plan_cli)}
+DEFAULT_ART_DIR = {json.dumps(art_default)}
+QA_GOAL = {json.dumps(clean_goal)}
+SCOPE_FILES = {repr(clean_scope)}
+VERIFY_CMDS = {repr(v_cmds)}
+FINAL_CMDS = {repr(f_cmds)}
+MAX_ROUNDS = {m_rounds}
+
+VERIFY_SCHEMA = {{
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {{
+        "ok": {{"type": "boolean"}},
+        "failed_cmd": {{"type": "string"}},
+        "error_summary": {{"type": "string"}},
+        "touched_files": {{"type": "array", "items": {{"type": "string"}}}},
+    }},
+    "required": ["ok", "failed_cmd", "error_summary", "touched_files"],
+}}
+
+FIXER_SCHEMA = {{
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {{
+        "ok": {{"type": "boolean"}},
+        "fixed_ids": {{"type": "array", "items": {{"type": "string"}}}},
+        "files_modified": {{"type": "array", "items": {{"type": "string"}}}},
+        "summary": {{"type": "string"}},
+    }},
+    "required": ["ok", "fixed_ids", "files_modified", "summary"],
+}}
+
+DESTROYER_SCHEMA = {{
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {{
+        "verdict": {{"type": "string", "enum": ["PASS", "FAIL"]}},
+        "crit": {{"type": "integer", "minimum": 0}},
+        "high": {{"type": "integer", "minimum": 0}},
+        "med": {{"type": "integer", "minimum": 0}},
+        "findings": {{"type": "string"}},
+        "scope_files": {{"type": "array", "items": {{"type": "string"}}}},
+    }},
+    "required": ["verdict", "crit", "high", "med", "findings", "scope_files"],
+}}
+
+
+def _plan_env():
+    art = os.environ.get("PLANNER_ARTIFACT_DIR") or os.environ.get("CAVERN_ARTIFACT_DIR") or DEFAULT_ART_DIR
+    return {{**os.environ, "PLANNER_ARTIFACT_DIR": art, "CAVERN_ARTIFACT_DIR": art, "PLANNER_WORKSPACE_ROOT": REPO_ROOT}}
+
+
+async def _run_verify_with_repair(phase_label, cmds, runner_role, fixer_role, max_repairs):
+    cmd_lines = "\\n".join(f"  {{i}}. {{c}}" for i, c in enumerate(cmds, 1))
+    last_res = {{"ok": False, "failed_cmd": "", "error_summary": "not run", "touched_files": []}}
+    for attempt in range(max_repairs + 1):
+        runner_prompt = (
+            f"{{phase_label}} — SINGLE VERIFY OWNER (`1-verify-owner`, attempt {{attempt + 1}}/{{max_repairs + 1}}).\\n"
+            f"Run these commands SEQUENTIALLY in `{{REPO_ROOT}}` (stop on first non-zero exit):\\n{{cmd_lines}}\\n"
+            "FORBIDDEN: parallel heavy commands, weakening/skipping tests or thresholds, git commit/push.\\n"
+            "Return JSON via finish: {{ok, failed_cmd, error_summary, touched_files}}."
+        )
+        res = await agent(
+            runner_prompt,
+            schema=VERIFY_SCHEMA,
+            role=runner_role if attempt == 0 else f"{{runner_role}} Retry {{attempt}}",
+            type_name="self",
+            workspace="inherit",
+            model="flash",
+        )
+        if isinstance(res, dict) and res.get("ok") is True:
+            return True, res
+        last_res = res if isinstance(res, dict) else {{"ok": False, "failed_cmd": "", "error_summary": str(res), "touched_files": []}}
+        if attempt >= max_repairs:
+            return False, last_res
+        failed_cmd = str(last_res.get("failed_cmd") or "")
+        err_summary = str(last_res.get("error_summary") or "Verification command failed.")
+        fixer_prompt = (
+            f"[MANUAL_SLICE] {{phase_label}} — VERIFY FIXER (repair {{attempt + 1}}/{{max_repairs}}; Model=flash).\\n"
+            f"Failed command: `{{failed_cmd}}`\\n"
+            f"Failure output:\\n{{err_summary}}\\n"
+            "Fix root cause cleanly in minimal scoped files.\\n"
+            "FORBIDDEN: weakening, skipping, deleting, or relaxing any test assertion, regression contract, or QA threshold.\\n"
+            "Return JSON via finish: {{ok, fixed_ids, files_modified, summary}}."
+        )
+        await agent(
+            fixer_prompt,
+            schema=FIXER_SCHEMA,
+            role=f"{{fixer_role}} #{{attempt + 1}}",
+            type_name="self",
+            workspace="inherit",
+            model="flash",
+        )
+    return False, last_res
+
+
+async def main():
+    phase("Phase 1: Pre-QA Verify")
+    p1_ok, p1_res = await _run_verify_with_repair("Phase 1 Pre-QA Verify", VERIFY_CMDS, "Verify Runner", "Verify Fixer", 2)
+    if not p1_ok:
+        log(f"QA_PHASE1_ABORT|err={{str((p1_res or {{}}).get('error_summary') or '')[:160]}}")
+        return "QA_LOOP_DONE|converged=False|rounds=0|crit=0|high=0|final_ok=False"
+
+    converged = False
+    rounds_run = 0
+    last_crit = 0
+    last_high = 0
+
+    with tempfile.TemporaryDirectory(prefix="dfp_qa_loop_") as tmp_dir:
+        for r in range(1, MAX_ROUNDS + 1):
+            rounds_run = r
+            phase(f"Phase 2: QA Round {{r}}/{{MAX_ROUNDS}}")
+            p_res = subprocess.run(
+                [sys.executable, "-B", PLAN_CLI, "--workspace", REPO_ROOT, "qa", "prompt", "--goal", QA_GOAL{extra_prompt_args_src}, "--round", str(r), "--max-rounds", str(MAX_ROUNDS), "--json"],
+                shell=False,
+                env=_plan_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if p_res.returncode != 0:
+                raise RuntimeError(f"qa prompt failed ({{p_res.returncode}}): {{p_res.stderr or p_res.stdout}}")
+            d_prompt = json.loads(p_res.stdout).get("prompt") or ""
+            destroyer_prompt = (
+                f"[L3] QA Destroyer Round {{r}}/{{MAX_ROUNDS}}.\\n{{d_prompt}}\\n"
+                "Return structured JSON via finish: {{verdict ('PASS'|'FAIL'), crit (int), high (int), med (int), findings (str), scope_files (list[str])}}."
+            )
+            d_res = await agent(
+                destroyer_prompt,
+                schema=DESTROYER_SCHEMA,
+                role=f"QA Destroyer R{{r}} [L3]",
+                type_name="self",
+                workspace="inherit",
+                model="pro",
+            )
+            verdict = str((d_res or {{}}).get("verdict") or "FAIL").strip().upper()
+            crit = int((d_res or {{}}).get("crit") or 0)
+            high = int((d_res or {{}}).get("high") or 0)
+            med = int((d_res or {{}}).get("med") or 0)
+            last_crit, last_high = crit, high
+            log(f"QA_ROUND|r={{r}}/{{MAX_ROUNDS}}|verdict={{verdict}}|crit={{crit}}|high={{high}}|med={{med}}")
+            if verdict == "PASS" and crit == 0 and high == 0:
+                converged = True
+                break
+
+            findings_txt = str((d_res or {{}}).get("findings") or "").strip() or f"VERDICT={{verdict}} CRIT={{crit}} HIGH={{high}} MED={{med}}"
+            findings_file = pathlib.Path(tmp_dir) / f"qa_findings_r{{r}}.txt"
+            findings_file.write_text(findings_txt + "\\n", encoding="utf-8")
+            raw_scope = (d_res or {{}}).get("scope_files") or SCOPE_FILES or []
+            scope_csv = ",".join(str(x).strip() for x in raw_scope if str(x).strip())
+            fp_res = subprocess.run(
+                [sys.executable, "-B", PLAN_CLI, "--workspace", REPO_ROOT, "qa", "fix-prompt", "--findings", f"@{{findings_file}}", "--scope", scope_csv, "--round", str(r), "--json"],
+                shell=False,
+                env=_plan_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if fp_res.returncode != 0:
+                raise RuntimeError(f"qa fix-prompt failed ({{fp_res.returncode}}): {{fp_res.stderr or fp_res.stdout}}")
+            f_prompt = json.loads(fp_res.stdout).get("prompt") or findings_txt
+            fixer_prompt = (
+                f"{{f_prompt}}\\n"
+                "FORBIDDEN: weakening, skipping, deleting, or relaxing any test assertion, regression contract, or QA threshold.\\n"
+                "Return JSON via finish: {{ok, fixed_ids, files_modified, summary}}."
+            )
+            await agent(
+                fixer_prompt,
+                schema=FIXER_SCHEMA,
+                role=f"QA Fixer R{{r}}",
+                type_name="self",
+                workspace="inherit",
+                model="flash",
+            )
+            rv_ok, _ = await _run_verify_with_repair(
+                f"Phase 2 Round {{r}} Re-Verify",
+                VERIFY_CMDS,
+                f"Verify Runner R{{r}}",
+                f"Verify Fixer R{{r}}",
+                1,
+            )
+            if not rv_ok:
+                log(f"QA_ROUND|r={{r}}|reverify=FAILED")
+
+    phase("Phase 3: Final Verify Gate")
+    final_ok, _ = await _run_verify_with_repair("Phase 3 Final Verify Gate", FINAL_CMDS, "Final Verify Gate", "Final Verify Fixer", 1)
+    return f"QA_LOOP_DONE|converged={{converged}}|rounds={{rounds_run}}|crit={{last_crit}}|high={{last_high}}|final_ok={{bool(final_ok)}}"
+
+
+_QA_SUMMARY = await main()
+print(_QA_SUMMARY)
+log(_QA_SUMMARY)
+_QA_SUMMARY
+'''
+    out.write_text(script, encoding="utf-8")
+    return out
 
 
 def add_regression_contract(
@@ -617,7 +923,26 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--files", nargs="*", default=[])
     p_pr.add_argument("--acceptance", action="append", default=[])
     p_pr.add_argument("--contracts", default="")
+    p_pr.add_argument("--round", type=int, default=1)
+    p_pr.add_argument("--max-rounds", type=int, default=3)
     p_pr.add_argument("--json", action="store_true")
+
+    p_fp = sub.add_parser("fix-prompt", help="Generate bounded [MANUAL_SLICE] flash Fixer subagent prompt for QA findings.")
+    p_fp.add_argument("--findings", required=True, help="Findings text or @path to findings file.")
+    p_fp.add_argument("--scope", default="", help="Comma-separated list of scoped files.")
+    p_fp.add_argument("--round", type=int, default=1)
+    p_fp.add_argument("--json", action="store_true")
+
+    p_el = sub.add_parser("emit-loop", help="Emit _WorkflowAstAuditor-clean run_workflow script for converging QA loop.")
+    p_el.add_argument("--out", required=True, help="Output path for the generated workflow script.")
+    p_el.add_argument("--verify-cmd", action="append", default=[], help="Sequential verify command (repeatable).")
+    p_el.add_argument("--final-cmd", action="append", default=[], help="Sequential final verify gate command (repeatable).")
+    p_el.add_argument("--max-rounds", type=int, default=3)
+    p_el.add_argument("--goal", default="")
+    p_el.add_argument("--files", nargs="*", default=[])
+    p_el.add_argument("--acceptance", action="append", default=[])
+    p_el.add_argument("--artifact-dir", default="")
+    p_el.add_argument("--json", action="store_true")
 
     p_add = sub.add_parser("add-contract", help="Append a new frozen 1-bug=1-test regression contract.")
     p_add.add_argument("--id", required=True)
@@ -726,11 +1051,63 @@ def main(argv: list[str] | None = None) -> int:
             acceptance_criteria=args.acceptance,
             profile=profile,
             contracts_count=c_count,
+            round_num=args.round,
+            max_rounds=args.max_rounds,
         )
         if args.json:
             print(json.dumps(built, indent=2, ensure_ascii=False))
         else:
             print(built["prompt"])
+        return 0
+
+    if args.qa_cmd == "fix-prompt":
+        raw_findings = str(args.findings or "")
+        if raw_findings.startswith("@"):
+            ref = raw_findings[1:].strip()
+            fp = Path(ref) if Path(ref).is_absolute() else (ws_root / ref)
+            if not fp.is_file():
+                print(f"QA_FIX_PROMPT|ERROR=findings_file_not_found:{fp}", file=sys.stderr)
+                return 2
+            findings_text = fp.read_text(encoding="utf-8", errors="ignore")
+        else:
+            findings_text = raw_findings
+        scope_files = [s.strip() for s in str(args.scope or "").split(",") if s.strip()]
+        built = build_qa_fixer_prompt(findings_text, scope_files=scope_files, round_num=args.round)
+        if args.json:
+            print(json.dumps(built, indent=2, ensure_ascii=False))
+        else:
+            print(built["prompt"])
+        return 0
+
+    if args.qa_cmd == "emit-loop":
+        out_p = emit_converging_qa_workflow(
+            ws_root,
+            args.out,
+            args.verify_cmd,
+            args.final_cmd,
+            max_rounds=args.max_rounds,
+            goal=args.goal,
+            scope_files=args.files,
+            acceptance_criteria=args.acceptance,
+            artifact_dir=args.artifact_dir or None,
+        )
+        def_v, def_f = _default_qa_loop_cmds(ws_root, profile)
+        v_cmds = [str(c).strip() for c in (args.verify_cmd or []) if str(c).strip()] or def_v
+        f_cmds = [str(c).strip() for c in (args.final_cmd or []) if str(c).strip()] or def_f
+        res_out = {
+            "ok": True,
+            "outPath": str(out_p),
+            "maxRounds": max(1, int(args.max_rounds)),
+            "verifyCmds": v_cmds,
+            "finalCmds": f_cmds,
+        }
+        if args.json:
+            print(json.dumps(res_out, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"QA_EMIT_LOOP|out={out_p}|max_rounds={res_out['maxRounds']}|"
+                f"verify_cmds={len(v_cmds)}|final_cmds={len(f_cmds)}"
+            )
         return 0
 
     if args.qa_cmd == "add-contract":

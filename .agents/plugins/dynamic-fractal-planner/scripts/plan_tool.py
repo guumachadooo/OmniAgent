@@ -1492,7 +1492,7 @@ def main() -> None:
 
     p_qa = sub.add_parser(
         "qa",
-        help="Universal Adversarial QA Gate & Frozen Regression Contracts (status|verify-contracts|gate|prompt|add-contract).",
+        help="Universal Adversarial QA Gate & Frozen Regression Contracts (status|verify-contracts|gate|prompt|fix-prompt|emit-loop|add-contract).",
     )
     p_qa.add_argument("extra_args", nargs=argparse.REMAINDER)
 

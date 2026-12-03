@@ -9210,6 +9210,219 @@ class TestCapabilityActivationRatchet(unittest.TestCase):
             self.assertEqual(pinned["slice_id"], "W1.c1")
 
 
+class TestV2283ConvergingQaLoop(unittest.TestCase):
+    """v2.28.3: Converging QA Destroyer + bounded [MANUAL_SLICE] flash Fixer loop."""
+
+    def test_converging_qa_destroyer_and_fixer_prompts_and_cli(self) -> None:
+        import qa_gate  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True, exist_ok=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps({"schema_version": 5, "adversarial_qa": {"enabled": True}}),
+                encoding="utf-8",
+            )
+
+            d_prompt = qa_gate.build_cold_context_qa_prompt(
+                goal="Audit converging QA round",
+                changed_files=["a.cs"],
+                round_num=2,
+                max_rounds=3,
+            )
+            self.assertEqual(d_prompt["round"], 2)
+            self.assertEqual(d_prompt["maxRounds"], 3)
+            self.assertIn("Round 2/3", d_prompt["prompt"])
+            self.assertIn("VERDICT:", d_prompt["prompt"])
+            self.assertIn("CRIT == 0 && HIGH == 0", d_prompt["prompt"])
+
+            f_prompt = qa_gate.build_qa_fixer_prompt("CRIT-1 null deref in a.cs", scope_files=["a.cs"], round_num=2)
+            self.assertEqual(f_prompt["round"], 2)
+            self.assertEqual(f_prompt["scope_files"], ["a.cs"])
+            self.assertIn("[MANUAL_SLICE]", f_prompt["prompt"])
+            self.assertIn("a.cs", f_prompt["prompt"])
+            self.assertIn("CRIT-1 null deref", f_prompt["prompt"])
+
+            res_p = run_script(
+                "plan_tool.py",
+                ["--workspace", str(repo), "qa", "prompt", "--goal", "Verify a.cs", "--round", "2", "--max-rounds", "3", "--json"],
+            )
+            self.assertEqual(res_p.returncode, 0, res_p.stdout + res_p.stderr)
+            p_data = json.loads(res_p.stdout)
+            self.assertEqual(p_data["round"], 2)
+            self.assertEqual(p_data["maxRounds"], 3)
+            self.assertIn("Round 2/3", p_data["prompt"])
+            self.assertIn("VERDICT:", p_data["prompt"])
+
+            res_f = run_script(
+                "plan_tool.py",
+                ["--workspace", str(repo), "qa", "fix-prompt", "--findings", "HIGH: leak", "--scope", "a.cs", "--round", "1", "--json"],
+            )
+            self.assertEqual(res_f.returncode, 0, res_f.stdout + res_f.stderr)
+            f_data = json.loads(res_f.stdout)
+            self.assertEqual(f_data["round"], 1)
+            self.assertEqual(f_data["scope_files"], ["a.cs"])
+            self.assertIn("[MANUAL_SLICE]", f_data["prompt"])
+            self.assertIn("HIGH: leak", f_data["prompt"])
+
+            findings_file = repo / "findings.txt"
+            findings_file.write_text("CRIT-2: race in a.cs\n", encoding="utf-8")
+            res_f_at = run_script(
+                "plan_tool.py",
+                ["--workspace", str(repo), "qa", "fix-prompt", "--findings", f"@{findings_file}", "--scope", "a.cs,b.cs", "--round", "2", "--json"],
+            )
+            self.assertEqual(res_f_at.returncode, 0, res_f_at.stdout + res_f_at.stderr)
+            f_at_data = json.loads(res_f_at.stdout)
+            self.assertEqual(f_at_data["scope_files"], ["a.cs", "b.cs"])
+            self.assertIn("CRIT-2: race in a.cs", f_at_data["prompt"])
+
+    def test_emit_converging_qa_workflow_ast_cli_and_runtime(self) -> None:
+        import ast  # noqa: E402
+        import asyncio  # noqa: E402
+        import planner_guard_delegation as pgd  # noqa: E402
+        import qa_gate  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True, exist_ok=True)
+            (repo / ".agents" / "planner_profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 5,
+                        "adversarial_qa": {
+                            "enabled": True,
+                            "gate_command": "python3 -B .agents/agent/cavern_bug_hunter.py --gate",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            wf_out = repo / "scratch" / "qa_loop.py"
+            res_cli = run_script(
+                "plan_tool.py",
+                [
+                    "--workspace",
+                    str(repo),
+                    "qa",
+                    "emit-loop",
+                    "--out",
+                    str(wf_out),
+                    "--verify-cmd",
+                    "python3 -B verify_universal.py --git-stat",
+                    "--verify-cmd",
+                    "python3 -B run_plugin_tests.py --fast",
+                    "--final-cmd",
+                    "python3 -B cavern_bug_hunter.py --gate",
+                    "--max-rounds",
+                    "3",
+                    "--json",
+                ],
+            )
+            self.assertEqual(res_cli.returncode, 0, res_cli.stdout + res_cli.stderr)
+            cli_data = json.loads(res_cli.stdout)
+            self.assertTrue(cli_data["ok"])
+            self.assertEqual(cli_data["maxRounds"], 3)
+            self.assertEqual(len(cli_data["verifyCmds"]), 2)
+            self.assertEqual(cli_data["finalCmds"], ["python3 -B cavern_bug_hunter.py --gate"])
+            self.assertTrue(wf_out.is_file())
+
+            src = wf_out.read_text(encoding="utf-8")
+            tree = ast.parse(src)
+            deleg_cfg = schema_migrations.resolve_delegation_config({"schema_version": 5})
+            self.assertIsNone(pgd._WorkflowAstAuditor(src, cfg=deleg_cfg, repo=repo).audit())
+
+            agent_calls = [
+                n for n in ast.walk(tree)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "agent"
+            ]
+            self.assertGreaterEqual(len(agent_calls), 4)
+            for ac in agent_calls:
+                kw_names = {kw.arg for kw in ac.keywords}
+                self.assertIn("model", kw_names)
+                self.assertIn("role", kw_names)
+                self.assertIn("schema", kw_names)
+                self.assertNotIn(None, kw_names)
+
+            self.assertIn("[MANUAL_SLICE]", src)
+            self.assertIn("FORBIDDEN: weakening", src)
+            self.assertIn("QA_LOOP_DONE|converged=", src)
+            self.assertIn('"verdict"', src)
+            self.assertIn('"crit"', src)
+            self.assertIn('"high"', src)
+            self.assertIn('"med"', src)
+            self.assertIn('"findings"', src)
+            self.assertIn('"scope_files"', src)
+
+            # Default verify/final commands CLI path (non-JSON)
+            wf_def = repo / "scratch" / "qa_loop_def.py"
+            res_def = run_script(
+                "plan_tool.py",
+                ["--workspace", str(repo), "qa", "emit-loop", "--out", str(wf_def)],
+            )
+            self.assertEqual(res_def.returncode, 0, res_def.stdout + res_def.stderr)
+            self.assertIn("QA_EMIT_LOOP|", res_def.stdout)
+            def_src = wf_def.read_text(encoding="utf-8")
+            self.assertIsNone(pgd._WorkflowAstAuditor(def_src, cfg=deleg_cfg, repo=repo).audit())
+            self.assertIn("cavern_bug_hunter.py --gate", def_src)
+
+            # Runtime execution simulation of emitted script (Round 1 FAIL -> Fixer -> Re-verify -> Round 2 PASS)
+            wf_sim = qa_gate.emit_converging_qa_workflow(
+                repo,
+                repo / "scratch" / "qa_loop_sim.py",
+                ["echo v1"],
+                ["echo final"],
+                max_rounds=3,
+                goal="Verify simulated flow",
+                scope_files=["a.cs"],
+            )
+            sim_src = wf_sim.read_text(encoding="utf-8").rsplit("\n_QA_SUMMARY = await main()", 1)[0]
+            logs: list[str] = []
+            phases: list[str] = []
+            calls: list[dict[str, Any]] = []
+
+            async def fake_agent(prompt: str = "", schema: Any = None, role: str = "", type_name: str = "self", workspace: str = "inherit", model: str = "") -> dict[str, Any]:
+                calls.append({"role": role, "model": model, "prompt": prompt, "schema": schema})
+                if role.startswith("QA Destroyer R1"):
+                    return {"verdict": "FAIL", "crit": 1, "high": 0, "med": 0, "findings": "CRIT-1: null deref", "scope_files": ["a.cs"]}
+                if role.startswith("QA Destroyer R2"):
+                    return {"verdict": "PASS", "crit": 0, "high": 0, "med": 0, "findings": "", "scope_files": ["a.cs"]}
+                if role.startswith("QA Fixer") or "Fixer" in role:
+                    return {"ok": True, "fixed_ids": ["CRIT-1"], "files_modified": ["a.cs"], "summary": "fixed"}
+                return {"ok": True, "failed_cmd": "", "error_summary": "", "touched_files": []}
+
+            ns: dict[str, Any] = {
+                "agent": fake_agent,
+                "phase": lambda name: phases.append(name),
+                "log": lambda *a: logs.append(" ".join(str(x) for x in a)),
+            }
+            exec(compile(sim_src, str(wf_sim), "exec"), ns)
+            summary = asyncio.run(ns["main"]())
+            self.assertEqual(summary, "QA_LOOP_DONE|converged=True|rounds=2|crit=0|high=0|final_ok=True")
+            roles = [c["role"] for c in calls]
+            self.assertEqual(roles, ["Verify Runner", "QA Destroyer R1 [L3]", "QA Fixer R1", "Verify Runner R1", "QA Destroyer R2 [L3]", "Final Verify Gate"])
+            models = [c["model"] for c in calls]
+            self.assertEqual(models, ["flash", "pro", "flash", "flash", "pro", "flash"])
+
+            # Runtime simulation: Phase 1 abort after 2 failed repairs
+            p1_calls: list[str] = []
+
+            async def fail_p1_agent(prompt: str = "", schema: Any = None, role: str = "", type_name: str = "self", workspace: str = "inherit", model: str = "") -> dict[str, Any]:
+                p1_calls.append(role)
+                if "Fixer" in role:
+                    return {"ok": True, "fixed_ids": [], "files_modified": [], "summary": "tried"}
+                return {"ok": False, "failed_cmd": "echo v1", "error_summary": "boom", "touched_files": []}
+
+            ns_abort: dict[str, Any] = {
+                "agent": fail_p1_agent,
+                "phase": lambda name: None,
+                "log": lambda *a: None,
+            }
+            exec(compile(sim_src, str(wf_sim), "exec"), ns_abort)
+            abort_summary = asyncio.run(ns_abort["main"]())
+            self.assertEqual(abort_summary, "QA_LOOP_DONE|converged=False|rounds=0|crit=0|high=0|final_ok=False")
+            self.assertEqual(p1_calls, ["Verify Runner", "Verify Fixer #1", "Verify Runner Retry 1", "Verify Fixer #2", "Verify Runner Retry 2"])
+
+
 def _stamp_plugin_tests_passed() -> None:
     art_dir = (os.environ.get("PLANNER_ARTIFACT_DIR") or os.environ.get("CAVERN_ARTIFACT_DIR") or "").strip()
     if not art_dir or os.environ.get("PLANNER_NO_HOOK_STAMP"):

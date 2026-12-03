@@ -1,6 +1,6 @@
 {
   "schema_version": 5,
-  "plugin_version": "2.28.2",
+  "plugin_version": "2.28.3",
   "docs_format_version": 1,
   "project_name": "OmniAgent",
   "planner_mode": "auto",
