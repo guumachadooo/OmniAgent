@@ -853,7 +853,7 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
       "    hs = rpc('hook_session_start', {'repoPath': rdir})",
       "    print('=== SESSION_START', rdir.split('/')[-1], 'ok=', hs.get('ok'), 'ver=', hs.get('pluginVersion'), '===')",
       "    for m in (hs.get('messages') or []): print(m[:1800])",
-      "boot = rpc('shell_exec', {'cwd': '/root/.gemini/antigravity/scratch/OmniAgent', 'command': 'for r in OmniAgent Cavern dynamic-fractal-planner; do p=/root/.gemini/antigravity/scratch/$r; echo \"=== REPO: $r ===\"; git -C \"$p\" status -sb; git -C \"$p\" log -n 5 --oneline; [ -f \"$p/.agents/docs/SESSION_HANDOFF.md\" ] && echo \"--- HANDOFF ---\" && head -n 30 \"$p/.agents/docs/SESSION_HANDOFF.md\"; [ -f \"$p/.agents/docs/PROJECT_HISTORY.md\" ] && echo \"--- HISTORY ---\" && (grep -A 5 -m 1 \"Version History\" \"$p/.agents/docs/PROJECT_HISTORY.md\" || head -n 12 \"$p/.agents/docs/PROJECT_HISTORY.md\"); done'})",
+      "boot = rpc('shell_exec', {'cwd': '/root/.gemini/antigravity/scratch/OmniAgent', 'command': 'for r in OmniAgent Cavern dynamic-fractal-planner; do p=/root/.gemini/antigravity/scratch/$r; echo \"=== REPO: $r ===\"; git -C \"$p\" status -sb; git -C \"$p\" log -n 5 --oneline; for hf in HANDOFF.md SESSION_HANDOFF.md; do [ -f \"$p/.agents/docs/$hf\" ] && echo \"--- $hf ---\" && head -n 25 \"$p/.agents/docs/$hf\"; done; [ -f \"$p/.agents/docs/PROJECT_HISTORY.md\" ] && echo \"--- HISTORY ---\" && (grep -A 5 -m 1 \"Version History\" \"$p/.agents/docs/PROJECT_HISTORY.md\" || head -n 12 \"$p/.agents/docs/PROJECT_HISTORY.md\"); done'})",
       "print(boot.get('stdout', ''))",
     ].join("\n");
 
