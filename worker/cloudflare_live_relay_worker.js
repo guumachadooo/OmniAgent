@@ -329,6 +329,222 @@ async function loadSwarmIndex(store, idxKey) {
   }
 }
 
+/** @type {Map<string, Promise<any>>} */
+const MESH_CAS_MUTEX_MAP = new Map();
+
+/**
+ * Serializes concurrent CAS operations per bucket in-process (complementing DO blockConcurrencyWhile).
+ * @template T
+ * @param {string} lockKey
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+async function runMeshCasLock(lockKey, fn) {
+  const prev = MESH_CAS_MUTEX_MAP.get(lockKey) || Promise.resolve();
+  /** @type {() => void} */
+  let release = () => {};
+  const gate = new Promise((resolve) => {
+    release = /** @type {() => void} */ (resolve);
+  });
+  const chained = prev.then(() => gate);
+  MESH_CAS_MUTEX_MAP.set(lockKey, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (MESH_CAS_MUTEX_MAP.get(lockKey) === chained) {
+      MESH_CAS_MUTEX_MAP.delete(lockKey);
+    }
+  }
+}
+
+/**
+ * @param {any} raw
+ * @returns {string}
+ */
+function sanitizeMeshSliceId(raw) {
+  return String(raw || "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64);
+}
+
+/**
+ * @param {any} arr
+ * @param {number} [maxItems=16]
+ * @param {number} [maxLen=64]
+ * @returns {string[]}
+ */
+function sanitizeStringList(arr, maxItems = 16, maxLen = 64) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const item of arr) {
+    const s = String(item || "").trim().replace(/[^A-Za-z0-9_.\/\*-]/g, "").slice(0, maxLen);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * @param {any} arr
+ * @param {number} [maxItems=32]
+ * @returns {string[]}
+ */
+function sanitizeGlobList(arr, maxItems = 32) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const item of arr) {
+    const s = String(item || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\.\/+/, "")
+      .replace(/^\/+/, "")
+      .replace(/[^A-Za-z0-9_.\/\*-]/g, "")
+      .slice(0, 180);
+    if (s && s !== "none" && !out.includes(s)) out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * Simple wildcard matcher supporting `*` and `**`.
+ * @param {string} text
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function wildcardMatch(text, pattern) {
+  if (pattern === "*" || pattern === "**") return true;
+  const specialRe = new RegExp("[.+^$" + "{}()|[" + "\\]\\\\]", "g");
+  const escaped = pattern
+    .replace(specialRe, "\\$&")
+    .replace(/\*\*/g, ".*")
+    .replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`).test(text);
+}
+
+/**
+ * Mirrors wave_scheduler.py `_globs_overlap(a, b)` for exclusive file-write lease conflict detection.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function globsOverlap(a, b) {
+  const na = String(a || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const nb = String(b || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!na || !nb) return false;
+  if (na === nb || na === "*" || nb === "*" || na === "**" || nb === "**") return true;
+  if (wildcardMatch(na, nb) || wildcardMatch(nb, na)) return true;
+  const pa = na.split("*")[0].replace(/\/+$/, "");
+  const pb = nb.split("*")[0].replace(/\/+$/, "");
+  if (pa && pb && (pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * @param {any} candidate
+ * @param {any[]} activeClaimed
+ * @returns {{ sliceId: string, claimedBy: string, pattern: string } | null}
+ */
+function findMeshLeaseConflict(candidate, activeClaimed) {
+  const cWrites = Array.isArray(candidate.writes) ? candidate.writes : [];
+  const cLocks = Array.isArray(candidate.locks) ? candidate.locks : [];
+  for (const active of activeClaimed) {
+    if (!active || active.sliceId === candidate.sliceId) continue;
+    const aWrites = Array.isArray(active.writes) ? active.writes : [];
+    for (const cw of cWrites) {
+      for (const aw of aWrites) {
+        if (globsOverlap(cw, aw)) {
+          return { sliceId: active.sliceId, claimedBy: active.claimedBy, pattern: `${cw}<->${aw}` };
+        }
+      }
+    }
+    const aLocks = Array.isArray(active.locks) ? active.locks : [];
+    for (const lk of cLocks) {
+      if (lk && lk !== "none" && aLocks.includes(lk)) {
+        return { sliceId: active.sliceId, claimedBy: active.claimedBy, pattern: `lock:${lk}` };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Reaps expired `"claimed"` leases (`leaseExpiresAtMs <= nowMs`) back to `"pending"`.
+ * @param {any} state
+ * @param {number} nowMs
+ * @returns {number}
+ */
+function reapExpiredMeshLeases(state, nowMs) {
+  if (!state || !Array.isArray(state.slices)) return 0;
+  let reaped = 0;
+  for (const s of state.slices) {
+    if (s && s.status === "claimed" && Number(s.leaseExpiresAtMs) > 0 && Number(s.leaseExpiresAtMs) <= nowMs) {
+      s.status = "pending";
+      s.claimedBy = "";
+      s.leaseToken = "";
+      s.leaseExpiresAtMs = 0;
+      s.reapCount = (Number(s.reapCount) || 0) + 1;
+      s.updatedAtUtc = new Date(nowMs).toISOString();
+      reaped++;
+    }
+  }
+  return reaped;
+}
+
+/**
+ * @param {any} slice
+ * @param {string} workerId
+ * @param {number} nowMs
+ * @param {number} ttlSec
+ */
+function assignMeshLease(slice, workerId, nowMs, ttlSec) {
+  slice.status = "claimed";
+  slice.claimedBy = workerId;
+  slice.leaseToken = `lt_${nowMs.toString(36)}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  slice.claimedAtMs = nowMs;
+  slice.leaseExpiresAtMs = nowMs + ttlSec * 1000;
+  slice.updatedAtUtc = new Date(nowMs).toISOString();
+}
+
+/**
+ * @param {any} state
+ * @returns {boolean}
+ */
+function isMeshWaveComplete(state) {
+  if (!state || !Array.isArray(state.slices) || state.slices.length === 0) return false;
+  return state.slices.every((s) => s.status === "staged" || s.status === "integrated");
+}
+
+/**
+ * @param {KvLike} store
+ * @param {string} meshKey
+ * @returns {Promise<any>}
+ */
+async function loadMeshState(store, meshKey) {
+  try {
+    const raw = await store.get(meshKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.slices)) {
+        return parsed;
+      }
+    }
+  } catch (_err) {
+    // ignore
+  }
+  return {
+    waveId: "",
+    mode: "mesh",
+    baseSha256: "",
+    createdAtUtc: null,
+    updatedAtUtc: null,
+    waveDone: false,
+    slices: [],
+  };
+}
+
 /**
  * Evaluates live online/standby status from stored presence history without discarding lastSeenUtc.
  * @param {string} channel
@@ -572,6 +788,133 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
     }
 
     return jsonResp({ ok: false, error: "Unknown vault endpoint." }, 404);
+  }
+
+  // ==================== V6.3 ZERO-TRUST BOOTSTRAP MANUAL (/v1/bootstrap) ====================
+  if (request.method === "GET" && path === "/v1/bootstrap") {
+    const auth = await verifyVaultAuth(request, env, store);
+    if (!auth.ok) {
+      return jsonResp({ ok: false, error: auth.error }, auth.status || 401);
+    }
+
+    const pythonHelper = [
+      "import os, json, hmac, hashlib, gzip, base64, time, uuid, urllib.request",
+      "PT = open('/tmp/.cf_proxy_token').read().strip()",
+      "CF = open('/tmp/.cf_token').read().strip()",
+      "BASE = 'http://127.0.0.1:3000'",
+      "def req(p, m='GET', b=None, hdr=None):",
+      "    h = {'X-Proxy-Token': PT}",
+      "    if hdr: h.update(hdr)",
+      "    d = json.dumps(b).encode() if isinstance(b, (dict, list)) else b",
+      "    if isinstance(b, (dict, list)): h.setdefault('Content-Type', 'application/json')",
+      "    with urllib.request.urlopen(urllib.request.Request(BASE + p, data=d, headers=h, method=m), timeout=30) as r:",
+      "        return json.loads(r.read().decode())",
+      "def _xor(k, n, data):",
+      "    out = bytearray(len(data))",
+      "    for blk, off in enumerate(range(0, len(data), 32)):",
+      "        ks = hashlib.sha256(k + n + blk.to_bytes(4, 'big')).digest()",
+      "        for i, b in enumerate(data[off:off+32]): out[off+i] = b ^ ks[i]",
+      "    return bytes(out)",
+      "def dec(khex, ctx, env):",
+      "    kb, n, ct, tag, gz = bytes.fromhex(khex), base64.b64decode(env['nonce']), base64.b64decode(env['ct']), base64.b64decode(env['tag']), bool(env.get('gz'))",
+      "    mk = hmac.new(kb, b'omni-mac-v4:' + n, hashlib.sha256).digest()",
+      "    exp = hmac.new(mk, b'omni-v4|' + ctx.encode() + b'|' + (b'1' if gz else b'0') + b'|' + n + ct, hashlib.sha256).digest()",
+      "    if not hmac.compare_digest(tag, exp): raise RuntimeError('BAD_MAC')",
+      "    pt = _xor(hmac.new(kb, b'omni-enc-v4:' + n, hashlib.sha256).digest(), n, ct)",
+      "    return json.loads((gzip.decompress(pt) if gz else pt).decode())",
+      "def enc(khex, ctx, obj):",
+      "    kb, raw = bytes.fromhex(khex), json.dumps(obj, separators=(',', ':')).encode()",
+      "    gz = len(raw) > 512",
+      "    pt = gzip.compress(raw, compresslevel=6) if gz else raw",
+      "    n = os.urandom(16)",
+      "    ct = _xor(hmac.new(kb, b'omni-enc-v4:' + n, hashlib.sha256).digest(), n, pt)",
+      "    mk = hmac.new(kb, b'omni-mac-v4:' + n, hashlib.sha256).digest()",
+      "    tag = hmac.new(mk, b'omni-v4|' + ctx.encode() + b'|' + (b'1' if gz else b'0') + b'|' + n + ct, hashlib.sha256).digest()",
+      "    return {'v': 4, 'gz': gz, 'nonce': base64.b64encode(n).decode(), 'ct': base64.b64encode(ct).decode(), 'tag': base64.b64encode(tag).decode()}",
+      "vkey = hmac.new(b'cavern-vault-enc-key-v1', CF.encode(), hashlib.sha256).hexdigest()",
+      "pair = dec(vkey, 'vault:v1:default', req('/relay/v1/vault/get')['envelope'])['secrets']['CAVERN_BRIDGE_PAIR_SECRET']",
+      "dh = hashlib.sha256(('wake-channel-v2:' + pair).encode()).hexdigest()",
+      "ak = hashlib.sha256(('agent-access-v4:' + pair).encode()).hexdigest()",
+      "def rpc(cmd, args=None, ch='termux', timeout=25):",
+      "    ah = {'X-Device-Hash': dh, 'X-Agent-Key': ak, 'X-Agent-Channel': ch}",
+      "    rid = str(uuid.uuid4())",
+      "    req('/relay/v1/agent/cmd', 'POST', {'requestId': rid, 'envelope': enc(pair, 'cmd:' + rid, {'cmd': cmd, 'args': args or {}, 'requestId': rid, 'utc': int(time.time())})}, ah)",
+      "    t0 = time.time()",
+      "    while time.time() - t0 < timeout:",
+      "        rj = req(f'/relay/v1/agent/result?requestId={rid}', hdr=ah)",
+      "        if rj.get('ready'): return dec(pair, 'res:' + rid, rj['result']['envelope'])",
+      "        time.sleep(0.4)",
+      "    raise TimeoutError(f'RPC timeout: {ch}:{cmd}')",
+      "st = req('/relay/v1/agent/status', hdr={'X-Device-Hash': dh, 'X-Agent-Key': ak, 'X-Agent-Channel': 'termux'})",
+      "if not st.get('online') or (st.get('ageSeconds') or 999) > 300:",
+      "    try: rpc('launch_termux_daemon', {}, ch='android', timeout=12); time.sleep(3)",
+      "    except Exception: pass",
+      "for rdir in ('/root/.gemini/antigravity/scratch/OmniAgent', '/root/.gemini/antigravity/scratch/Cavern'):",
+      "    hs = rpc('hook_session_start', {'repoPath': rdir})",
+      "    print('=== SESSION_START', rdir.split('/')[-1], 'ok=', hs.get('ok'), 'ver=', hs.get('pluginVersion'), '===')",
+      "    for m in (hs.get('messages') or []): print(m[:1800])",
+      "boot = rpc('shell_exec', {'cwd': '/root/.gemini/antigravity/scratch/OmniAgent', 'command': 'for r in OmniAgent Cavern dynamic-fractal-planner; do p=/root/.gemini/antigravity/scratch/$r; echo \"=== REPO: $r ===\"; git -C \"$p\" status -sb; git -C \"$p\" log -n 5 --oneline; [ -f \"$p/.agents/docs/SESSION_HANDOFF.md\" ] && echo \"--- HANDOFF ---\" && head -n 30 \"$p/.agents/docs/SESSION_HANDOFF.md\"; [ -f \"$p/.agents/docs/PROJECT_HISTORY.md\" ] && echo \"--- HISTORY ---\" && (grep -A 5 -m 1 \"Version History\" \"$p/.agents/docs/PROJECT_HISTORY.md\" || head -n 12 \"$p/.agents/docs/PROJECT_HISTORY.md\"); done'})",
+      "print(boot.get('stdout', ''))",
+    ].join("\n");
+
+    return jsonResp({
+      ok: true,
+      schema: "omni-bootstrap-v1",
+      workerVersion: 6,
+      protocolVersion: 4,
+      note: "Zero-trust protocol manual (contains NO secrets). Use local /tmp/.cf_token via http://127.0.0.1:3000/relay/* in memory only; NEVER print secrets or edit /app/applet.",
+      mandatoryBootSequence: [
+        "1. Run the in-memory Python boot helper below via shell (NEVER write files to /app/applet or /tmp).",
+        "2. Unlock /relay/v1/vault/get using /tmp/.cf_token -> extract CAVERN_BRIDGE_PAIR_SECRET in memory.",
+        "3. Check /relay/v1/agent/status (channel=termux). If offline/stale, wake Termux via channel=android cmd=launch_termux_daemon.",
+        "4. Call Termux RPC hook_session_start on active repos (OmniAgent, Cavern) and read SESSION_HANDOFF.md, PROJECT_HISTORY.md, and git log so you have full continuity before answering.",
+        "5. Route ALL file reads/edits/writes/commands through Termux RPCs where OmniAgent daemon enforces Dynamic Fractal Planner hooks deterministically. Finish substantive work with verify_universal.py --git-stat, unit tests, hook_stop, and plan_tool.py handoff.",
+      ],
+      reposOnTermux: {
+        OmniAgent: "/root/.gemini/antigravity/scratch/OmniAgent",
+        Cavern: "/root/.gemini/antigravity/scratch/Cavern",
+        DynamicFractalPlanner: "/root/.gemini/antigravity/scratch/dynamic-fractal-planner",
+        GlobalPlugin: "/root/.gemini/config/plugins/dynamic-fractal-planner",
+      },
+      cryptoSpec: {
+        vaultKey: "hmac_sha256(b'cavern-vault-enc-key-v1', cf_token.encode()).hexdigest()",
+        vaultContext: "vault:v1:default",
+        deviceHash: "sha256(('wake-channel-v2:' + pair_hex).encode()).hexdigest()",
+        agentKey: "sha256(('agent-access-v4:' + pair_hex).encode()).hexdigest()",
+        envelopeFields: ["v", "gz", "nonce", "ct", "tag"],
+        compression: "gzip (when gz=true)",
+        encKey: "hmac_sha256(bytes.fromhex(key_hex), b'omni-enc-v4:' + nonce)",
+        macKey: "hmac_sha256(bytes.fromhex(key_hex), b'omni-mac-v4:' + nonce)",
+        ctrBlock: "sha256(encKey + nonce + blk.to_bytes(4, 'big'))",
+        macInput: "b'omni-v4|' + ctx.encode() + b'|' + (b'1' if gz else b'0') + b'|' + nonce + ct",
+        cmdContext: "'cmd:' + requestId",
+        resContext: "'res:' + requestId",
+        resultEnvelopePath: "response['result']['envelope']",
+      },
+      rpcReference: {
+        termux: [
+          "hook_session_start({repoPath})",
+          "hook_pre_invocation({repoPath, lastUserInput})",
+          "hook_status({repoPath})",
+          "hook_stop({repoPath, lastAssistantMessage})",
+          "file_read({path, repoPath?, startLine?, endLine?, maxChars?, tail?})",
+          "file_edit({path, repoPath?, targetContent, replacementContent, allowMultiple?})",
+          "file_write({path, repoPath?, content})",
+          "file_list({path, repoPath?, limit?})",
+          "shell_exec({command, cwd?, timeoutSec?})",
+          "parallel_exec({tasks:[{command, cwd?}]})",
+          "git_apply_bundle({bundle|blobId, repoPath?})",
+          "git_commit_push({bundle|blobId, message, remote?, branch?, push?, repoPath?})",
+        ],
+        android: ["ping", "status", "launch_termux_daemon", "termux_run", "cf_deploy_worker"],
+      },
+      mirrorParityRules: [
+        "OmniAgent/agent/* <-> Cavern/.agents/agent/*",
+        "OmniAgent/worker/cloudflare_live_relay_worker.js <-> Cavern/.agents/docs/cloudflare_live_relay_worker.js",
+        "Classify any new file under agent/ in BOTH .agents/host_matrix.json files and verify with host-audit + verify_universal.py --git-stat.",
+      ],
+      pythonHelper,
+    });
   }
 
   // ==================== V4/V6 FULL-AGENT MULTI-CHANNEL RELAY (/v1/agent/*) ====================
@@ -1085,11 +1428,19 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
         const kind = String(item.kind || "turn").replace(/[^a-z0-9_-]/gi, "").toLowerCase().slice(0, 24) || "turn";
         const contentHash = String(item.contentHash || "").replace(/[^0-9a-f]/gi, "").toLowerCase().slice(0, 64);
         const tsMs = Number.isFinite(Number(item.tsMs)) && Number(item.tsMs) > 0 ? Math.floor(Number(item.tsMs)) : Date.now();
+        const thinkingChars = Number.isFinite(Number(item.thinkingChars))
+          ? Math.max(0, Math.min(200000, Math.floor(Number(item.thinkingChars))))
+          : 0;
+        const textChars = Number.isFinite(Number(item.textChars))
+          ? Math.max(0, Math.min(200000, Math.floor(Number(item.textChars))))
+          : 0;
         validated.push({
           eventId,
           kind,
           contentHash,
           tsMs,
+          thinkingChars,
+          textChars,
           replace: Boolean(item.replace),
           envelope: normalizeV4Envelope(item.envelope),
         });
@@ -1126,6 +1477,7 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
       let accepted = 0;
       let updated = 0;
       let skippedDuplicates = 0;
+      let skippedDowngrades = 0;
       for (const item of validated) {
         const existingIdx = byId.get(item.eventId);
         if (existingIdx !== undefined) {
@@ -1135,6 +1487,11 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
             continue;
           }
           if (item.replace) {
+            const prevThinkingChars = Math.max(0, Number(prev.thinkingChars) || 0);
+            if (prevThinkingChars > 0 && item.thinkingChars < prevThinkingChars) {
+              skippedDowngrades++;
+              continue;
+            }
             conv.lastSeq += 1;
             conv.events[existingIdx] = {
               seq: conv.lastSeq,
@@ -1142,6 +1499,8 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
               kind: item.kind,
               contentHash: item.contentHash,
               tsMs: item.tsMs,
+              thinkingChars: Math.max(prevThinkingChars, item.thinkingChars),
+              textChars: item.textChars,
               receivedAtUtc: nowUtc,
               envelope: item.envelope,
             };
@@ -1159,6 +1518,8 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
           kind: item.kind,
           contentHash: item.contentHash,
           tsMs: item.tsMs,
+          thinkingChars: item.thinkingChars,
+          textChars: item.textChars,
           receivedAtUtc: nowUtc,
           envelope: item.envelope,
         });
@@ -1195,6 +1556,7 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
         accepted,
         updated,
         skippedDuplicates,
+        skippedDowngrades,
         lastSeq: conv.lastSeq,
         eventCount: conv.events.length,
         updatedAtUtc: nowUtc,
@@ -1258,6 +1620,482 @@ async function handleRealtimeRoutes(request, url, path, store, env) {
     }
 
     return jsonResp({ ok: false, error: "Unknown transcript endpoint." }, 404);
+  }
+
+  // ==================== V7.0 E2E FLIGHT RECORDER & DO HOOK-STATE MIRROR (/v1/flight-recorder/*) ====================
+  if (path.startsWith("/v1/flight-recorder/")) {
+    const bucket = await resolveAgentBucket(request);
+    if (!bucket) {
+      return jsonResp({
+        ok: false,
+        error: "Missing or invalid X-Device-Hash / X-Agent-Key headers (64 hex chars each).",
+      }, 401);
+    }
+    const frPrefix = `fr:${bucket}:`;
+
+    if (request.method === "POST" && path === "/v1/flight-recorder/save") {
+      const parsed = await readBoundedJson(request, 256 * 1024);
+      if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+      const d = parsed.data || {};
+      const lane = sanitizeId(d.lane || "hook_state") || "hook_state";
+      if (!isValidV4Envelope(d.envelope)) {
+        return jsonResp({ ok: false, error: "Invalid E2E flight-recorder envelope (expected v4 ciphertext)." }, 400);
+      }
+      const nowUtc = new Date().toISOString();
+      const rec = {
+        lane,
+        sessionId: sanitizeId(d.sessionId || "default") || "default",
+        seq: Math.max(0, Number(d.seq) || 0),
+        updatedAtUtc: nowUtc,
+        envelope: normalizeV4Envelope(d.envelope),
+      };
+      await store.put(`${frPrefix}lane:${lane}`, JSON.stringify(rec), { expirationTtl: 7 * 24 * 3600 });
+      return jsonResp({ ok: true, lane, seq: rec.seq, updatedAtUtc: nowUtc });
+    }
+
+    if (request.method === "GET" && path === "/v1/flight-recorder/latest") {
+      const lane = sanitizeId(url.searchParams.get("lane") || "hook_state") || "hook_state";
+      const raw = await store.get(`${frPrefix}lane:${lane}`);
+      if (!raw) {
+        return jsonResp({ ok: false, error: `No flight-recorder checkpoint found for lane '${lane}'.` }, 404);
+      }
+      const rec = JSON.parse(raw);
+      return jsonResp({ ok: true, ...rec });
+    }
+
+    return jsonResp({ ok: false, error: "Unknown flight-recorder endpoint." }, 404);
+  }
+
+  // ==================== V7.0 MULTI-ACCOUNT SUBAGENT & COOPERATIVE MESH ENGINE (/v1/mesh/*) ====================
+  if (path.startsWith("/v1/mesh/")) {
+    const bucket = await resolveAgentBucket(request);
+    if (!bucket) {
+      return jsonResp({
+        ok: false,
+        error: "Missing or invalid X-Device-Hash / X-Agent-Key headers (64 hex chars each).",
+      }, 401);
+    }
+    const meshKey = `mesh:${bucket}:state`;
+
+    return await runMeshCasLock(`mesh:${bucket}`, async () => {
+      let state = await loadMeshState(store, meshKey);
+      const nowMs = Date.now();
+      let reapedCount =
+        path === "/v1/mesh/claim" || path === "/v1/mesh/heartbeat" ? 0 : reapExpiredMeshLeases(state, nowMs);
+
+      if (request.method === "POST" && path === "/v1/mesh/plan-init") {
+        const parsed = await readBoundedJson(request, 256 * 1024);
+        if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+        const d = parsed.data || {};
+        const waveId = sanitizeId(d.waveId || `w_${nowMs.toString(36)}`);
+        const baseSha256 = String(d.baseSha256 || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase().slice(0, 64);
+        if (!baseSha256) {
+          return jsonResp({ ok: false, error: "Missing valid hex baseSha256 for mesh wave initialization." }, 400);
+        }
+        const rawSlices = Array.isArray(d.slices) ? d.slices : [];
+        if (rawSlices.length === 0 || rawSlices.length > 32) {
+          return jsonResp({ ok: false, error: "Expected 1..32 slices in /v1/mesh/plan-init." }, 400);
+        }
+        const validatedSlices = [];
+        const seenIds = new Set();
+        for (let i = 0; i < rawSlices.length; i++) {
+          const item = rawSlices[i];
+          if (!item || typeof item !== "object" || !isValidV4Envelope(item.envelope)) {
+            return jsonResp({ ok: false, error: `Slice at index ${i} missing valid v4 E2E envelope.` }, 400);
+          }
+          const sliceId = sanitizeMeshSliceId(item.sliceId);
+          if (!sliceId || seenIds.has(sliceId)) {
+            return jsonResp({ ok: false, error: `Invalid or duplicate sliceId at index ${i}.` }, 400);
+          }
+          seenIds.add(sliceId);
+          validatedSlices.push({
+            sliceId,
+            kind: item.kind === "subagent" ? "subagent" : "slice",
+            role: String(item.role || "worker").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 32) || "worker",
+            tier: String(item.tier || "L2").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 12) || "L2",
+            deps: sanitizeStringList(item.deps, 16, 48),
+            writes: sanitizeGlobList(item.writes, 32),
+            reads: sanitizeGlobList(item.reads, 32),
+            locks: sanitizeStringList(item.locks, 16, 48),
+            termuxOnly: Boolean(item.termuxOnly),
+            baseSha256,
+            overlayBlobId: sanitizeId(item.overlayBlobId || ""),
+            status: "pending",
+            claimedBy: "",
+            leaseToken: "",
+            claimedAtMs: 0,
+            leaseExpiresAtMs: 0,
+            reapCount: 0,
+            updatedAtUtc: new Date(nowMs).toISOString(),
+            envelope: normalizeV4Envelope(item.envelope),
+            result: null,
+          });
+        }
+        const nowUtc = new Date(nowMs).toISOString();
+        state = {
+          waveId,
+          mode: d.mode === "subagent" ? "subagent" : "mesh",
+          baseSha256,
+          createdAtUtc: nowUtc,
+          updatedAtUtc: nowUtc,
+          waveDone: false,
+          slices: validatedSlices,
+        };
+        await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        return jsonResp({
+          ok: true,
+          waveId: state.waveId,
+          baseSha256: state.baseSha256,
+          sliceCount: state.slices.length,
+          updatedAtUtc: nowUtc,
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/mesh/subagent-spawn") {
+        const parsed = await readBoundedJson(request, 256 * 1024);
+        if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+        const d = parsed.data || {};
+        if (!isValidV4Envelope(d.envelope)) {
+          return jsonResp({ ok: false, error: "Invalid subagent envelope (expected v4 E2E ciphertext)." }, 400);
+        }
+        const jobId = sanitizeMeshSliceId(d.jobId || d.sliceId || `sub_${nowMs.toString(36)}_${crypto.randomUUID().slice(0, 6)}`);
+        const baseSha256 =
+          String(d.baseSha256 || state.baseSha256 || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase().slice(0, 64) ||
+          "0".repeat(40);
+        const nowUtc = new Date(nowMs).toISOString();
+        if (!state.waveId) {
+          state.waveId = `w_sub_${nowMs.toString(36)}`;
+          state.mode = "subagent";
+          state.baseSha256 = baseSha256;
+          state.createdAtUtc = nowUtc;
+        }
+        const jobRec = {
+          sliceId: jobId,
+          kind: "subagent",
+          role: String(d.role || "subagent").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 32) || "subagent",
+          tier: String(d.tier || "L2").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 12) || "L2",
+          deps: sanitizeStringList(d.deps, 16, 48),
+          writes: sanitizeGlobList(d.writes, 32),
+          reads: sanitizeGlobList(d.reads, 32),
+          locks: sanitizeStringList(d.locks, 16, 48),
+          termuxOnly: Boolean(d.termuxOnly),
+          baseSha256,
+          overlayBlobId: sanitizeId(d.overlayBlobId || ""),
+          status: "pending",
+          claimedBy: "",
+          leaseToken: "",
+          claimedAtMs: 0,
+          leaseExpiresAtMs: 0,
+          reapCount: 0,
+          updatedAtUtc: nowUtc,
+          envelope: normalizeV4Envelope(d.envelope),
+          result: null,
+        };
+        state.slices = state.slices.filter((s) => s.sliceId !== jobId);
+        state.slices.push(jobRec);
+        state.waveDone = false;
+        state.updatedAtUtc = nowUtc;
+        await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        return jsonResp({
+          ok: true,
+          waveId: state.waveId,
+          jobId,
+          role: jobRec.role,
+          baseSha256,
+          status: "pending",
+          updatedAtUtc: nowUtc,
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/mesh/claim") {
+        const parsed = await readBoundedJson(request, 32 * 1024);
+        if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+        const d = parsed.data || {};
+        const claimNowMs =
+          Number.isFinite(Number(d.nowMs)) && Number(d.nowMs) > 0 ? Math.floor(Number(d.nowMs)) : Date.now();
+        state = await loadMeshState(store, meshKey);
+        reapedCount = reapExpiredMeshLeases(state, claimNowMs);
+        const workerId = String(d.workerId || "worker").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 48) || "worker";
+        const roleFilter = String(d.role || "").trim().toLowerCase();
+        const kindFilter = String(d.kind || "").trim().toLowerCase();
+        const specificId = sanitizeMeshSliceId(d.sliceId || d.jobId || "");
+        const isTermuxPeer = Boolean(d.isTermuxPeer);
+        const ttlSec = Math.max(15, Math.min(240, Number(d.leaseTtlSec) || 240));
+
+        const doneIds = new Set(
+          state.slices.filter((s) => s.status === "staged" || s.status === "integrated").map((s) => s.sliceId)
+        );
+        const activeClaimed = state.slices.filter((s) => s.status === "claimed");
+
+        if (specificId) {
+          const target = state.slices.find((s) => s.sliceId === specificId);
+          if (!target) {
+            if (reapedCount > 0) await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+            return jsonResp({ ok: false, error: `Slice '${specificId}' not found.` }, 404);
+          }
+          if (target.status !== "pending") {
+            if (reapedCount > 0) await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+            return jsonResp({
+              ok: false,
+              claimed: false,
+              reason: "already_claimed_or_done",
+              status: target.status,
+              claimedBy: target.claimedBy,
+            }, 409);
+          }
+          const unmetDeps = target.deps.filter((dep) => !doneIds.has(dep));
+          if (unmetDeps.length > 0) {
+            if (reapedCount > 0) await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+            return jsonResp({ ok: false, claimed: false, reason: "unmet_deps", unmetDeps }, 409);
+          }
+          const conflict = findMeshLeaseConflict(target, activeClaimed);
+          if (conflict) {
+            if (reapedCount > 0) await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+            return jsonResp({
+              ok: false,
+              claimed: false,
+              reason: "lease_conflict",
+              conflictSliceId: conflict.sliceId,
+              conflictWorkerId: conflict.claimedBy,
+              conflictPattern: conflict.pattern,
+            }, 409);
+          }
+          assignMeshLease(target, workerId, claimNowMs, ttlSec);
+          state.updatedAtUtc = new Date(claimNowMs).toISOString();
+          await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+          return jsonResp({ ok: true, claimed: true, reapedCount, slice: target });
+        }
+
+        let chosen = null;
+        let blockedByConflict = null;
+        for (const cand of state.slices) {
+          if (cand.status !== "pending") continue;
+          if (kindFilter && cand.kind !== kindFilter) continue;
+          if (roleFilter && cand.role.toLowerCase() !== roleFilter) continue;
+          if (cand.termuxOnly && !isTermuxPeer) continue;
+          const unmet = cand.deps.filter((dep) => !doneIds.has(dep));
+          if (unmet.length > 0) continue;
+          const conflict = findMeshLeaseConflict(cand, activeClaimed);
+          if (conflict) {
+            blockedByConflict = conflict;
+            continue;
+          }
+          chosen = cand;
+          break;
+        }
+
+        if (!chosen) {
+          if (reapedCount > 0) {
+            state.updatedAtUtc = new Date(claimNowMs).toISOString();
+            await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+          }
+          if (blockedByConflict) {
+            return jsonResp({
+              ok: false,
+              claimed: false,
+              reason: "lease_conflict",
+              reapedCount,
+              conflictSliceId: blockedByConflict.sliceId,
+              conflictWorkerId: blockedByConflict.claimedBy,
+              conflictPattern: blockedByConflict.pattern,
+            }, 409);
+          }
+          return jsonResp({
+            ok: true,
+            claimed: false,
+            reapedCount,
+            waveDone: isMeshWaveComplete(state),
+            slice: null,
+          });
+        }
+
+        assignMeshLease(chosen, workerId, claimNowMs, ttlSec);
+        state.updatedAtUtc = new Date(claimNowMs).toISOString();
+        await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        return jsonResp({ ok: true, claimed: true, reapedCount, slice: chosen });
+      }
+
+      if (request.method === "POST" && path === "/v1/mesh/heartbeat") {
+        const parsed = await readBoundedJson(request, 32 * 1024);
+        if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+        const d = parsed.data || {};
+        const sliceId = sanitizeMeshSliceId(d.sliceId || d.jobId || "");
+        const leaseToken = sanitizeId(d.leaseToken || "");
+        const hbNowMs = Number.isFinite(Number(d.nowMs)) && Number(d.nowMs) > 0 ? Math.floor(Number(d.nowMs)) : nowMs;
+        reapedCount += reapExpiredMeshLeases(state, hbNowMs);
+        const target = state.slices.find((s) => s.sliceId === sliceId);
+        if (!target || target.status !== "claimed" || target.leaseToken !== leaseToken) {
+          if (reapedCount > 0) await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+          return jsonResp({ ok: false, error: "Invalid or expired mesh lease token." }, 409);
+        }
+        const ttlSec = Math.max(15, Math.min(240, Number(d.leaseTtlSec) || 240));
+        target.leaseExpiresAtMs = hbNowMs + ttlSec * 1000;
+        target.updatedAtUtc = new Date(hbNowMs).toISOString();
+        state.updatedAtUtc = target.updatedAtUtc;
+        await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        return jsonResp({
+          ok: true,
+          sliceId,
+          leaseExpiresAtMs: target.leaseExpiresAtMs,
+          ttlSeconds: ttlSec,
+        });
+      }
+
+      if (request.method === "POST" && (path === "/v1/mesh/stage" || path === "/v1/mesh/complete")) {
+        const parsed = await readBoundedJson(request, 512 * 1024);
+        if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+        const d = parsed.data || {};
+        const sliceId = sanitizeMeshSliceId(d.sliceId || d.jobId || "");
+        if (!sliceId) {
+          return jsonResp({ ok: false, error: "Missing sliceId or jobId." }, 400);
+        }
+        if (!isValidV4Envelope(d.envelope)) {
+          return jsonResp({ ok: false, error: "Missing valid v4 E2E result envelope (0 plaintext policy)." }, 400);
+        }
+        const target = state.slices.find((s) => s.sliceId === sliceId);
+        if (!target) {
+          return jsonResp({ ok: false, error: `Slice '${sliceId}' not found.` }, 404);
+        }
+        const leaseToken = sanitizeId(d.leaseToken || "");
+        if (target.status === "claimed" && target.leaseToken && leaseToken && target.leaseToken !== leaseToken) {
+          return jsonResp({ ok: false, reason: "lease_token_mismatch", error: "Lease token mismatch." }, 409);
+        }
+        const providedBaseSha = String(d.baseSha256 || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase().slice(0, 64);
+        if (target.baseSha256 && (!providedBaseSha || providedBaseSha !== target.baseSha256)) {
+          return jsonResp({
+            ok: false,
+            reason: "base_sha_mismatch",
+            expectedBaseSha256: target.baseSha256,
+            providedBaseSha256: providedBaseSha,
+            error: "Stale baseSha256 rejected by single-Integrator CAS guard.",
+          }, 409);
+        }
+        const verdictLines = Math.max(0, Math.min(20, Math.floor(Number(d.verdictLines) || 1)));
+        const nowUtc = new Date(nowMs).toISOString();
+        target.status = d.ok === false ? "failed" : "staged";
+        target.leaseToken = "";
+        target.leaseExpiresAtMs = 0;
+        target.updatedAtUtc = nowUtc;
+        target.result = {
+          ok: d.ok !== false,
+          workerId: String(d.workerId || target.claimedBy || "worker").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 48),
+          baseSha256: providedBaseSha || target.baseSha256,
+          verdictLines,
+          overlayBlobId: sanitizeId(d.overlayBlobId || ""),
+          stagedAtUtc: nowUtc,
+          envelope: normalizeV4Envelope(d.envelope),
+        };
+        state.waveDone = isMeshWaveComplete(state);
+        state.updatedAtUtc = nowUtc;
+        await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        return jsonResp({
+          ok: true,
+          sliceId,
+          status: target.status,
+          waveDone: state.waveDone,
+          updatedAtUtc: nowUtc,
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/mesh/integrate") {
+        const parsed = await readBoundedJson(request, 128 * 1024);
+        if (parsed.error) return jsonResp({ ok: false, error: parsed.error }, parsed.status);
+        const d = parsed.data || {};
+        const providedBaseSha = String(d.baseSha256 || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase().slice(0, 64);
+        if (state.baseSha256 && (!providedBaseSha || providedBaseSha !== state.baseSha256)) {
+          return jsonResp({
+            ok: false,
+            reason: "base_sha_mismatch",
+            expectedBaseSha256: state.baseSha256,
+            providedBaseSha256: providedBaseSha,
+            error: "Wave baseSha256 mismatch during single-Integrator commit.",
+          }, 409);
+        }
+        const requestedIds = Array.isArray(d.sliceIds)
+          ? new Set(d.sliceIds.map((x) => sanitizeMeshSliceId(x)).filter(Boolean))
+          : null;
+        const nowUtc = new Date(nowMs).toISOString();
+        const integratedIds = [];
+        for (const s of state.slices) {
+          if (s.status !== "staged") continue;
+          if (requestedIds && !requestedIds.has(s.sliceId)) continue;
+          if (s.result && s.result.baseSha256 && state.baseSha256 && s.result.baseSha256 !== state.baseSha256) {
+            return jsonResp({
+              ok: false,
+              reason: "base_sha_mismatch",
+              sliceId: s.sliceId,
+              error: `Slice '${s.sliceId}' staged against stale baseSha256.`,
+            }, 409);
+          }
+          s.status = "integrated";
+          s.updatedAtUtc = nowUtc;
+          integratedIds.push(s.sliceId);
+        }
+        const nextBaseSha = String(d.nextBaseSha256 || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase().slice(0, 64);
+        if (nextBaseSha) {
+          state.baseSha256 = nextBaseSha;
+          for (const s of state.slices) {
+            if (s.status === "pending") {
+              s.baseSha256 = nextBaseSha;
+            }
+          }
+        }
+        state.waveDone = isMeshWaveComplete(state);
+        state.updatedAtUtc = nowUtc;
+        await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        return jsonResp({
+          ok: true,
+          waveId: state.waveId,
+          integratedIds,
+          baseSha256: state.baseSha256,
+          waveDone: state.waveDone,
+          updatedAtUtc: nowUtc,
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/mesh/status") {
+        if (reapedCount > 0) {
+          state.updatedAtUtc = new Date(nowMs).toISOString();
+          await store.put(meshKey, JSON.stringify(state), { expirationTtl: SWARM_TTL_SECONDS });
+        }
+        const includeEnvelopes = url.searchParams.get("envelopes") !== "0";
+        const slicesOut = state.slices.map((s) => ({
+          ...s,
+          envelope: includeEnvelopes ? s.envelope : undefined,
+        }));
+        const pendingSubagents = state.slices.filter((s) => s.kind === "subagent" && s.status === "pending").length;
+        const stagedSubagents = state.slices.filter((s) => s.kind === "subagent" && s.status === "staged").length;
+        const activeLeases = state.slices
+          .filter((s) => s.status === "claimed")
+          .map((s) => ({
+            sliceId: s.sliceId,
+            claimedBy: s.claimedBy,
+            writes: s.writes,
+            locks: s.locks,
+            leaseExpiresAtMs: s.leaseExpiresAtMs,
+          }));
+        return jsonResp({
+          ok: true,
+          waveId: state.waveId || "",
+          mode: state.mode || "mesh",
+          baseSha256: state.baseSha256 || "",
+          waveDone: isMeshWaveComplete(state),
+          reapedCount,
+          pendingSubagents,
+          stagedSubagents,
+          activeLeases,
+          slices: slicesOut,
+          updatedAtUtc: state.updatedAtUtc || null,
+        });
+      }
+
+      if (request.method === "DELETE" && path === "/v1/mesh/clear") {
+        await store.delete(meshKey);
+        return jsonResp({ ok: true, cleared: true });
+      }
+
+      return jsonResp({ ok: false, error: "Unknown mesh endpoint." }, 404);
+    });
   }
 
   // ==================== V5/V6 ZERO-SECRET ECDH SMART KNOCK (/v1/knock/*) ====================
@@ -1652,6 +2490,15 @@ export class HubCoordinator {
   async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (
+      this.state &&
+      typeof this.state.blockConcurrencyWhile === "function" &&
+      (path.startsWith("/v1/mesh/") || path.startsWith("/v1/swarm/") || path.startsWith("/v1/flight-recorder/"))
+    ) {
+      return await this.state.blockConcurrencyWhile(async () => {
+        return await handleRealtimeRoutes(request, url, path, this.kv, this.env);
+      });
+    }
     return await handleRealtimeRoutes(request, url, path, this.kv, this.env);
   }
 }
@@ -1692,9 +2539,13 @@ export default {
         supportsOmniAgent: true,
         supportsChunkedBlobs: true,
         supportsSwarmBus: true,
+        supportsMesh: true,
+        supportsFlightRecorderLanes: true,
         supportsHotExec: true,
         supportsPresenceHistory: true,
         supportsVault: true,
+        supportsBootstrap: true,
+        bootstrapEndpoint: "/v1/bootstrap",
         supportsTranscripts: true,
         vaultConfigured,
         presenceOnlineTtlSec: AGENT_PRESENCE_TTL_SECONDS,
@@ -1705,6 +2556,11 @@ export default {
 
     if (!verifyOptionalAdminGate(request, env)) {
       return jsonResp({ ok: false, error: "Invalid or missing X-Admin-Key." }, 403);
+    }
+
+    // Zero-trust bootstrap manual handled directly at edge (instant deploy visibility, KV rate-limited)
+    if (request.method === "GET" && path === "/v1/bootstrap" && hasKv) {
+      return await handleRealtimeRoutes(request, url, path, env.RELAY_KV, env);
     }
 
     // ==================== UNIFIED TELEMETRY & LOG STORAGE (/v1/telemetry/* -> RELAY_KV) ====================

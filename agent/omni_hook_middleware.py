@@ -101,25 +101,55 @@ def resolve_fractal_plugin_root(repo: Path, explicit_root: Path | None = None) -
     return best_root, best_ver_str
 
 
+def resolve_target_path(repo: Path, raw_path: str) -> str:
+    """Resolve `raw_path` relative to `repo` when not absolute."""
+    clean = str(raw_path or "").strip()
+    if not clean:
+        return ""
+    p = Path(clean).expanduser()
+    try:
+        return str(p.resolve() if p.is_absolute() else (repo / p).resolve())
+    except OSError:
+        return clean
+
+def _extract_command_dir_probes(command: str) -> list[str]:
+    """Extract target directory hints from `git -C <dir>` or leading `cd <dir>`."""
+    probes: list[str] = []
+    if not command:
+        return probes
+    q_tok = r'("[^"]+"|\'[^\']+\'|[^\s;&|]+)'
+    for pat in (r'(?:^|[;&|\s])git\s+-C\s+' + q_tok, r'(?:^|[;&|]\s*)cd\s+' + q_tok):
+        for m in re.finditer(pat, command):
+            cand = m.group(1).strip().strip('"\'')
+            if cand and cand != '-' and not cand.startswith('$'):
+                probes.append(cand)
+    return probes
+
+
 def infer_effective_repo(default_repo: Path, args: dict[str, Any]) -> Path:
-    """Resolve the enclosing git/project repo for targeted paths or cwd."""
+    """Resolve the enclosing git/project repo for targeted paths, cwd, or shell_exec command."""
+    base_repo = default_repo.expanduser().resolve()
     probe_strs = [
         str(args.get("repoPath") or "").strip(),
+        str(args.get("repo") or "").strip(),
         str(args.get("cwd") or "").strip(),
         str(args.get("path") or "").strip(),
     ]
+    if not any(probe_strs):
+        probe_strs.extend(_extract_command_dir_probes(str(args.get("command") or "")))
     for raw in probe_strs:
         if not raw:
             continue
         try:
-            p = Path(raw).expanduser().resolve()
+            raw_p = Path(raw).expanduser()
+            p = raw_p.resolve() if raw_p.is_absolute() else (base_repo / raw_p).resolve()
         except OSError:
             continue
         cur = p if p.is_dir() else p.parent
         for ancestor in (cur, *cur.parents):
             if (ancestor / ".git").exists() or (ancestor / ".agents" / "planner_profile.json").is_file():
                 return ancestor
-    return default_repo.expanduser().resolve()
+    return base_repo
 
 
 def resolve_conversation_id(repo: Path, args: dict[str, Any]) -> str:
@@ -245,15 +275,26 @@ def run_hook_script(
 def _map_tool_call(cmd: str, args: dict[str, Any], repo: Path) -> tuple[str | None, dict[str, Any] | None]:
     """Map an OmniAgent daemon RPC command to `(hook_filename, native_tool_call)`."""
     if cmd == "file_read":
+        read_args: dict[str, Any] = {"Path": resolve_target_path(repo, str(args.get("path") or ""))}
+        if args.get("startLine") is not None:
+            try:
+                read_args["StartLine"] = int(args["startLine"])
+            except (TypeError, ValueError):
+                pass
+        if args.get("endLine") is not None:
+            try:
+                read_args["EndLine"] = int(args["endLine"])
+            except (TypeError, ValueError):
+                pass
         return "planner_guard_read.py", {
             "name": "read_file",
-            "args": {"Path": str(args.get("path") or "")},
+            "args": read_args,
         }
     if cmd == "file_write":
         return "planner_guard_files.py", {
             "name": "write_file",
             "args": {
-                "Path": str(args.get("path") or ""),
+                "Path": resolve_target_path(repo, str(args.get("path") or "")),
                 "Content": str(args.get("content") or ""),
             },
         }
@@ -261,7 +302,7 @@ def _map_tool_call(cmd: str, args: dict[str, Any], repo: Path) -> tuple[str | No
         return "planner_guard_files.py", {
             "name": "edit_file",
             "args": {
-                "Path": str(args.get("path") or ""),
+                "Path": resolve_target_path(repo, str(args.get("path") or "")),
                 "TargetContent": str(args.get("targetContent") or ""),
                 "ReplacementContent": str(args.get("replacementContent") or ""),
             },
@@ -296,12 +337,24 @@ def read_hook_state_summary(repo: Path, conv_id: str, plugin_version: str = "") 
                 state = loaded
         except Exception:
             state = {}
-    edited = state.get("edited_files") if isinstance(state.get("edited_files"), list) else []
+    edited: list[str] = []
+    seen: set[str] = set()
+    for key in ("code_files_edited", "plugin_files_edited", "doc_files_edited", "edited_files"):
+        vals = state.get(key)
+        if isinstance(vals, list):
+            for v in vals:
+                s = str(v)
+                if s and s not in seen:
+                    seen.add(s)
+                    edited.append(s)
     return {
         "conversationId": conv_id,
         "repo": str(repo),
         "pluginVersion": plugin_version,
         "needsVerify": bool(state.get("needs_verify", False)),
+        "needsBuild": bool(state.get("needs_build", False)),
+        "needsPluginTests": bool(state.get("needs_plugin_tests", False)),
+        "lastBuildFailed": bool(state.get("last_build_failed", False)),
         "editedCount": len(edited),
         "editedFiles": edited[-12:],
         "stateFile": str(state_file),
@@ -499,6 +552,17 @@ def run_post_tool_hooks(
                 "name": "write_file",
                 "args": {"Path": str((eff_repo / str(rel)).resolve())},
             })
+        if cmd == "git_commit_push" and not result.get("nothingToCommit"):
+            msg = str(args.get("message") or "").strip()
+            remote = str(args.get("remote") or "origin").strip()
+            branch = str(args.get("branch") or "master").strip()
+            sim_cmd = f"git commit -m {shlex.quote(msg)}"
+            if bool(args.get("push", True)):
+                sim_cmd += f" && git push {shlex.quote(remote)} {shlex.quote(branch)}"
+            tool_calls.append({
+                "name": "run_command",
+                "args": {"CommandLine": sim_cmd, "Cwd": str(eff_repo)},
+            })
     else:
         _, tc = _map_tool_call(cmd, args, eff_repo)
         if tc is not None:
@@ -506,7 +570,8 @@ def run_post_tool_hooks(
 
     messages: list[str] = []
     ok_flag = bool(result.get("ok", True))
-    exit_code = int(result.get("returncode", 0 if ok_flag else 1)) if isinstance(result.get("returncode"), int) else (0 if ok_flag else 1)
+    raw_ec = result.get("exitCode") if isinstance(result.get("exitCode"), int) else result.get("returncode")
+    exit_code = int(raw_ec) if isinstance(raw_ec, int) else (0 if ok_flag else 1)
     resp_preview = str(result.get("stdout") or result.get("error") or "")[:4000]
 
     for tc in tool_calls:
@@ -568,8 +633,15 @@ def run_lifecycle_hook(
 
     res = run_hook_script(plugin_root / "hooks" / fname, payload, cwd=eff_repo, timeout_sec=timeout)
     raw = res.get("raw") or {}
-    # planner_stop.py may emit {"decision":"block","reason":...} or {"injectSteps":[...]} or {"continue": True}
-    blocked = (not res["ok"]) or bool(raw.get("block")) or str(raw.get("decision") or "").lower() in ("block", "deny")
+    # planner_stop.py emits {"decision":"continue","reason":...} (or "block"/"deny"/injectSteps) when blocking stop
+    raw_dec = str(raw.get("decision") or "").strip().lower()
+    blocked = (
+        (not res["ok"])
+        or bool(raw.get("block"))
+        or bool(raw.get("continue"))
+        or (kind == "stop" and (raw_dec in ("block", "deny", "continue") or bool(raw.get("injectSteps"))))
+        or raw_dec in ("block", "deny")
+    )
     reason = res.get("reason") or str(raw.get("reason") or "")
     if not reason and blocked and res.get("messages"):
         reason = "\n".join(res["messages"])

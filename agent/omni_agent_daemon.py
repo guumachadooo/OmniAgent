@@ -59,7 +59,7 @@ try:
 except Exception:
     hook_mw = None
 
-AGENT_VERSION = "4.2.0"
+AGENT_VERSION = "4.2.1"
 DEFAULT_LOCAL_FS_PORT = 47921
 CRITICAL_COMMANDS = {"git_commit_push", "shell_exec", "adb_exec", "install_apk", "file_write", "file_edit"}
 DEFAULT_ANTIGRAVITY_CANDIDATES = (
@@ -211,7 +211,7 @@ def run_subprocess(
 
 
 def resolve_repo(default_repo: Path, args: dict[str, Any]) -> Path:
-    raw = str(args.get("repo") or "").strip()
+    raw = str(args.get("repoPath") or args.get("repo") or "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
     return default_repo.resolve()
@@ -666,8 +666,15 @@ class OmniAgentDaemon:
                     "push": push_r,
                 }
 
+            def _resolve_repo_path(raw: Any, fallback_to_repo: bool = False) -> Path:
+                s = str(raw or "").strip()
+                if not s:
+                    return repo if fallback_to_repo else Path("")
+                p = Path(s).expanduser()
+                return p.resolve() if p.is_absolute() else (repo / p).resolve()
+
             if cmd == "file_list":
-                target = Path(str(args.get("path") or repo)).expanduser().resolve()
+                target = _resolve_repo_path(args.get("path"), fallback_to_repo=True)
                 limit = max(1, min(300, int(args.get("limit") or 100)))
                 if not target.is_dir():
                     return {"ok": False, "cmd": cmd, "error": f"Directory not found: {target}"}
@@ -681,22 +688,40 @@ class OmniAgentDaemon:
                 return {"ok": True, "cmd": cmd, "path": str(target), "items": items}
 
             if cmd == "file_read":
-                target = Path(str(args.get("path") or "")).expanduser().resolve()
+                target = _resolve_repo_path(args.get("path"))
                 if not target.is_file():
                     return {"ok": False, "cmd": cmd, "error": f"File not found: {target}"}
                 max_chars = max(100, min(60000, int(args.get("maxChars") or 16000)))
                 tail = bool(args.get("tail", False))
                 txt = target.read_text(encoding="utf-8", errors="replace")
-                return {"ok": True, "cmd": cmd, "path": str(target), "size": len(txt), "content": _truncate(txt, max_chars, keep_tail=tail)}
+                lines = txt.splitlines()
+                total_lines = len(lines)
+                s_line = args.get("startLine")
+                e_line = args.get("endLine")
+                if s_line is not None or e_line is not None:
+                    start_idx = max(1, int(s_line or 1))
+                    end_idx = min(total_lines, int(e_line or total_lines)) if total_lines else 0
+                    sliced = "\n".join(lines[start_idx - 1 : end_idx]) if end_idx >= start_idx else ""
+                    return {
+                        "ok": True,
+                        "cmd": cmd,
+                        "path": str(target),
+                        "size": len(txt),
+                        "totalLines": total_lines,
+                        "startLine": start_idx,
+                        "endLine": end_idx,
+                        "content": _truncate(sliced, max_chars, keep_tail=tail),
+                    }
+                return {"ok": True, "cmd": cmd, "path": str(target), "size": len(txt), "totalLines": total_lines, "content": _truncate(txt, max_chars, keep_tail=tail)}
 
             if cmd == "file_write":
-                target = Path(str(args.get("path") or "")).expanduser().resolve()
+                target = _resolve_repo_path(args.get("path"))
                 content = str(args.get("content") or "")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
                 return {"ok": True, "cmd": cmd, "path": str(target), "bytes": len(content.encode("utf-8"))}
             if cmd == "file_edit":
-                target = Path(str(args.get("path") or "")).expanduser().resolve()
+                target = _resolve_repo_path(args.get("path"))
                 if not target.is_file():
                     return {"ok": False, "cmd": cmd, "error": f"File not found: {target}"}
                 target_content = str(args.get("targetContent") or "")
