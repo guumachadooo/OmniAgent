@@ -284,7 +284,8 @@
         "agent/omni_agent_daemon.py",
         "agent/termux_auto_pilot.py",
         "agent/install_termux_agent.sh",
-        "worker/cloudflare_live_relay_worker.js"
+        "worker/cloudflare_live_relay_worker.js",
+        "agent/omni_hook_middleware.py"
       ],
       "purpose": "Phone Termux daemon, zero-quota Auto-Pilot APK/plugin sync, installer & Cloudflare Unified Hub v6 Worker.",
       "per_host": {

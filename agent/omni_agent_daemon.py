@@ -54,10 +54,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import omni_protocol as proto
+try:
+    import omni_hook_middleware as hook_mw
+except Exception:
+    hook_mw = None
 
-AGENT_VERSION = "4.1.1"
+AGENT_VERSION = "4.2.0"
 DEFAULT_LOCAL_FS_PORT = 47921
-CRITICAL_COMMANDS = {"git_commit_push", "shell_exec", "adb_exec", "install_apk", "file_write"}
+CRITICAL_COMMANDS = {"git_commit_push", "shell_exec", "adb_exec", "install_apk", "file_write", "file_edit"}
 DEFAULT_ANTIGRAVITY_CANDIDATES = (
     "/root/.gemini/antigravity",
     str(Path.home() / ".gemini" / "antigravity"),
@@ -398,7 +402,12 @@ class OmniAgentDaemon:
         "file_list",
         "file_read",
         "file_write",
+        "file_edit",
         "file_export_bundle",
+        "hook_session_start",
+        "hook_pre_invocation",
+        "hook_stop",
+        "hook_status",
         "shell_exec",
         "parallel_exec",
         "adb_exec",
@@ -435,6 +444,11 @@ class OmniAgentDaemon:
 
     def send_heartbeat(self) -> None:
         env_info = detect_environment(self.repo_path, self.antigravity_dir)
+        if hook_mw is not None:
+            _p_root, _p_ver = hook_mw.resolve_fractal_plugin_root(self.repo_path)
+            env_info["tools"]["fractalHooksEnforced"] = _p_root is not None
+            if _p_ver:
+                env_info["tools"]["fractalPluginVersion"] = _p_ver
         payload = {
             "agentVersion": AGENT_VERSION,
             "hostEnv": env_info["hostEnv"],
@@ -448,14 +462,51 @@ class OmniAgentDaemon:
 
     def handle_command(self, cmd_payload: dict[str, Any]) -> dict[str, Any]:
         cmd = str(cmd_payload.get("cmd") or "").strip().lower()
-        args = cmd_payload.get("args") if isinstance(cmd_payload.get("args"), dict) else {}
+        args = dict(cmd_payload.get("args")) if isinstance(cmd_payload.get("args"), dict) else {}
 
         allowed, auth_note = verify_biometric_if_needed(self.security_mode, cmd, str(args.get("reason") or ""))
         if not allowed:
             return {"ok": False, "cmd": cmd, "error": auth_note}
 
         repo = resolve_repo(self.repo_path, args)
+        pre_messages: list[str] = []
+        if hook_mw is not None and cmd not in ("git_apply_bundle", "git_commit_push"):
+            pre = hook_mw.run_pre_tool_hooks(cmd, args, repo)
+            if not pre.get("allowed", True):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "hookBlocked": True,
+                    "hook": pre.get("hook", ""),
+                    "decision": pre.get("decision", "deny"),
+                    "reason": pre.get("reason", "Blocked by Dynamic Fractal Planner hook."),
+                    "error": pre.get("reason", "Blocked by Dynamic Fractal Planner hook."),
+                    "conversationId": pre.get("conversationId", ""),
+                    "pluginVersion": pre.get("pluginVersion", ""),
+                }
+            pre_messages = list(pre.get("messages") or [])
+            overwrites = pre.get("overwrites") or {}
+            if cmd == "shell_exec" and isinstance(overwrites.get("CommandLine"), str) and overwrites["CommandLine"].strip():
+                args["command"] = overwrites["CommandLine"]
+            elif cmd == "parallel_exec" and isinstance(overwrites.get("parallelCommands"), dict) and isinstance(args.get("tasks"), list):
+                new_tasks = []
+                for idx, item in enumerate(args["tasks"]):
+                    if isinstance(item, dict) and idx in overwrites["parallelCommands"]:
+                        item = {**item, "command": overwrites["parallelCommands"][idx]}
+                    new_tasks.append(item)
+                args["tasks"] = new_tasks
 
+        res = self._dispatch_command_inner(cmd, args, repo, auth_note)
+        if hook_mw is not None and isinstance(res, dict) and not res.get("hookBlocked"):
+            post = hook_mw.run_post_tool_hooks(cmd, args, repo, res)
+            if post.get("hookState"):
+                res["hookState"] = post["hookState"]
+            all_feedback = [*pre_messages, *(post.get("hookFeedback") or [])]
+            if all_feedback:
+                res["hookFeedback"] = all_feedback
+        return res
+
+    def _dispatch_command_inner(self, cmd: str, args: dict[str, Any], repo: Path, auth_note: str) -> dict[str, Any]:
         try:
             if cmd in ("ping", "status"):
                 return {
@@ -551,6 +602,21 @@ class OmniAgentDaemon:
                 )
                 if not isinstance(bundle, dict):
                     return {"ok": False, "cmd": cmd, "error": "Missing delta bundle or blobId."}
+                if hook_mw is not None:
+                    b_pre = hook_mw.run_bundle_pre_hooks(cmd, bundle, args, repo)
+                    if not b_pre.get("allowed", True):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "hookBlocked": True,
+                            "hook": b_pre.get("hook", ""),
+                            "decision": b_pre.get("decision", "deny"),
+                            "reason": b_pre.get("reason", "Blocked by Dynamic Fractal Planner hook."),
+                            "error": b_pre.get("reason", "Blocked by Dynamic Fractal Planner hook."),
+                            "blockedPath": b_pre.get("blockedPath", ""),
+                            "conversationId": b_pre.get("conversationId", ""),
+                            "pluginVersion": b_pre.get("pluginVersion", ""),
+                        }
                 pull_first = bool(args.get("pullFirst", False))
                 pull_info = None
                 if pull_first:
@@ -629,6 +695,29 @@ class OmniAgentDaemon:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
                 return {"ok": True, "cmd": cmd, "path": str(target), "bytes": len(content.encode("utf-8"))}
+            if cmd == "file_edit":
+                target = Path(str(args.get("path") or "")).expanduser().resolve()
+                if not target.is_file():
+                    return {"ok": False, "cmd": cmd, "error": f"File not found: {target}"}
+                target_content = str(args.get("targetContent") or "")
+                replacement_content = str(args.get("replacementContent") or "")
+                allow_multiple = bool(args.get("allowMultiple", False))
+                if not target_content:
+                    return {"ok": False, "cmd": cmd, "error": "targetContent is required for file_edit."}
+                original = target.read_text(encoding="utf-8", errors="replace")
+                matches = original.count(target_content)
+                if matches == 0:
+                    return {"ok": False, "cmd": cmd, "error": f"targetContent not found in {target}"}
+                if matches > 1 and not allow_multiple:
+                    return {"ok": False, "cmd": cmd, "error": f"targetContent matched {matches} times (pass allowMultiple=true or widen context)."}
+                updated = original.replace(target_content, replacement_content) if allow_multiple else original.replace(target_content, replacement_content, 1)
+                target.write_text(updated, encoding="utf-8")
+                return {"ok": True, "cmd": cmd, "path": str(target), "replacements": matches if allow_multiple else 1, "bytes": len(updated.encode("utf-8"))}
+            if cmd in ("hook_session_start", "hook_pre_invocation", "hook_stop", "hook_status"):
+                if hook_mw is None:
+                    return {"ok": False, "cmd": cmd, "error": "omni_hook_middleware is not available."}
+                kind = cmd.removeprefix("hook_")
+                return {"cmd": cmd, **hook_mw.run_lifecycle_hook(kind, args, repo)}
 
             if cmd == "file_export_bundle":
                 paths = [str(p) for p in (args.get("paths") or [])]
