@@ -32,6 +32,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from schema_migrations import compare_semver, parse_semver  # noqa: E402
+from workspace_jail import is_jail_active  # noqa: E402
 
 SYNC_PRESERVE_NAMES = frozenset({
     ".git",
@@ -675,6 +676,8 @@ def register_workspace(repo_root: Path, *, global_dir: str | Path | None = None)
     if os.environ.get("PLANNER_RUNNING_PLUGIN_TESTS") == "1" and not os.environ.get("PLANNER_WORKSPACES_FILE", "").strip():
         return False
     repo_resolved = Path(repo_root).expanduser().resolve()
+    if is_jail_active(repo_resolved):
+        return False
     if not repo_resolved.is_dir() or _is_temp_workspace_path(repo_resolved):
         return False
     reg_path = resolve_workspaces_registry_path(global_dir)
@@ -726,36 +729,38 @@ def _discover_fleet_targets(
             candidates.append(rp)
 
     _add_cand(repo_resolved)
-    for ws_str in _load_registered_workspaces(reg_path):
-        _add_cand(Path(ws_str))
-
-    fed = _read_json_dict(repo_resolved / ".agents" / "federation.json")
-    repos_map = fed.get("repos")
-    if isinstance(repos_map, dict):
-        for entry in repos_map.values():
-            if isinstance(entry, dict) and str(entry.get("termuxPath") or "").strip():
-                _add_cand(Path(str(entry["termuxPath"]).strip()))
-
-    profile = _read_json_dict(repo_resolved / ".agents" / "planner_profile.json")
-    pe = profile.get("plugin_evolution")
-    if isinstance(pe, dict) and str(pe.get("canonical_repo") or "").strip():
-        raw_canon = Path(str(pe["canonical_repo"]).strip()).expanduser()
-        _add_cand(raw_canon if raw_canon.is_absolute() else (repo_resolved / raw_canon))
-
+    jailed = is_jail_active(repo_resolved)
     explicit_set: set[Path] = set()
-    for er in (extra_repos or []):
-        if str(er or "").strip():
-            rp = Path(str(er).strip()).expanduser().resolve()
-            explicit_set.add(rp)
-            _add_cand(rp)
+    if not jailed:
+        for ws_str in _load_registered_workspaces(reg_path):
+            _add_cand(Path(ws_str))
 
-    if not os.environ.get("PLANNER_RUNNING_PLUGIN_TESTS") and repo_resolved.parent.is_dir():
-        try:
-            for sib in sorted(repo_resolved.parent.iterdir()):
-                if sib.is_dir() and not sib.is_symlink() and not _is_temp_or_test_dirname(sib.name):
-                    _add_cand(sib)
-        except OSError:
-            pass
+        fed = _read_json_dict(repo_resolved / ".agents" / "federation.json")
+        repos_map = fed.get("repos")
+        if isinstance(repos_map, dict):
+            for entry in repos_map.values():
+                if isinstance(entry, dict) and str(entry.get("termuxPath") or "").strip():
+                    _add_cand(Path(str(entry["termuxPath"]).strip()))
+
+        profile = _read_json_dict(repo_resolved / ".agents" / "planner_profile.json")
+        pe = profile.get("plugin_evolution")
+        if isinstance(pe, dict) and str(pe.get("canonical_repo") or "").strip():
+            raw_canon = Path(str(pe["canonical_repo"]).strip()).expanduser()
+            _add_cand(raw_canon if raw_canon.is_absolute() else (repo_resolved / raw_canon))
+
+        for er in (extra_repos or []):
+            if str(er or "").strip():
+                rp = Path(str(er).strip()).expanduser().resolve()
+                explicit_set.add(rp)
+                _add_cand(rp)
+
+        if not os.environ.get("PLANNER_RUNNING_PLUGIN_TESTS") and repo_resolved.parent.is_dir():
+            try:
+                for sib in sorted(repo_resolved.parent.iterdir()):
+                    if sib.is_dir() and not sib.is_symlink() and not _is_temp_or_test_dirname(sib.name):
+                        _add_cand(sib)
+            except OSError:
+                pass
 
     targets_by_plugin_dir: dict[Path, dict[str, Any]] = {}
 
@@ -784,7 +789,8 @@ def _discover_fleet_targets(
         if (emb / "plugin.json").is_file() or cand in explicit_set:
             _record_target("embedded", emb, cand)
 
-    _record_target("global", glob_dir, None)
+    if not jailed:
+        _record_target("global", glob_dir, None)
     return list(targets_by_plugin_dir.values())
 
 

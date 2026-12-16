@@ -4022,10 +4022,11 @@ class TestDelegationGuardAndPreInvocation(unittest.TestCase):
             img_ok = self._guard(repo, art, "invoke_subagent", {"TypeName": "image-generator", "Role": "Icon", "Prompt": "make icon"})
             self.assertEqual(img_ok["decision"], "allow")
 
-            # 3) Trivial research+pro is denied vs [L3]/dsp allow; flash_lite/flash pass
+            # 3) pro alias is blocked (resolves to xhigh -> use inherit+[L3]); research w/ [L3]+inherit passes; flash_lite/flash pass
             triv_pro = self._guard(repo, art, "invoke_subagent", {"TypeName": "research", "Role": "File Finder", "Prompt": "list files in src", "Model": "pro"})
             self.assertEqual(triv_pro["decision"], "deny")
-            dsp_pro = self._guard(repo, art, "invoke_subagent", {"TypeName": "research", "Role": "DSP Auditor", "Prompt": "audit kalman dsp math", "Model": "pro"})
+            self.assertIn("no_pro_xhigh", triv_pro["reason"])
+            dsp_pro = self._guard(repo, art, "invoke_subagent", {"TypeName": "research", "Role": "DSP Auditor [L3]", "Prompt": "audit kalman dsp math", "Model": "inherit"})
             self.assertEqual(dsp_pro["decision"], "allow")
             self.assertEqual(
                 self._guard(repo, art, "invoke_subagent", {"TypeName": "research", "Role": "Finder", "Prompt": "grep foo", "Model": "flash_lite"})["decision"],
@@ -7987,7 +7988,7 @@ class TestW58HorizontalCubicleOrchestration(unittest.TestCase):
             pro_cubs = wave_scheduler.decompose_wave_to_cubicles(
                 {"id": "W_PRO", "scope": "[L3] security hardening", "io": "ok", "probe": ""}, pro_meta, repo,
             )
-            self.assertEqual(pro_cubs[0]["model"], "pro")
+            self.assertEqual(pro_cubs[0]["model"], "inherit")
 
             self.assertEqual(wave_scheduler.infer_legacy_wave_meta({"id": "W0", "scope": "Audit notes", "io": "", "probe": "", "bullets": []})["tier"], "L0")
             self.assertEqual(wave_scheduler.infer_legacy_wave_meta({"id": "W1", "scope": "Edit foo.py", "io": "", "probe": "", "bullets": []})["tier"], "L1")
@@ -8114,7 +8115,7 @@ class TestW58HorizontalCubicleOrchestration(unittest.TestCase):
                 over2_src = 'items=[1,2,3,4]\nawait parallel(items, lambda x: agent("hi", schema={"type":"string"}, model="flash"))'
                 bad_cases = {
                     "missing_model": 'await agent("hi", schema={"type":"string"})',
-                    "negated_pro": 'await agent("no security, FORBIDDEN: architecture", schema={"type":"string"}, model="pro")',
+                    "pro_xhigh_alias": 'await agent("[L3] architecture audit", schema={"type":"string"}, model="pro")',
                     "kwargs_agent": 'kw={"model":"flash"}; await agent("hi", schema={"type":"string"}, **kw)',
                     "eval_call": 'eval("1+1"); await agent("hi", schema={"type":"string"}, model="flash")',
                     "shell_true": 'import subprocess\nsubprocess.run("ls", shell=True)\nawait agent("hi", schema={"type":"string"}, model="flash")',
@@ -8823,7 +8824,7 @@ class TestW66AiStudioAutoHooksAndPostflight(unittest.TestCase):
     def test_shell_shims_preserve_positional_args_and_recursive_proc_parent(self) -> None:
         import aistudio_shell_shims as shims
 
-        tmp_parent = "/tmp" if Path("/tmp").is_dir() else None
+        tmp_parent = "/tmp" if (Path("/tmp").is_dir() and os.access("/tmp", os.W_OK)) else None
         with tempfile.TemporaryDirectory(dir=tmp_parent) as td:
             repo = Path(td).resolve()
             (repo / "wild_file.txt").write_text("x\n", encoding="utf-8")
@@ -9401,7 +9402,7 @@ class TestV2283ConvergingQaLoop(unittest.TestCase):
             roles = [c["role"] for c in calls]
             self.assertEqual(roles, ["Verify Runner", "QA Destroyer R1 [L3]", "QA Fixer R1", "Verify Runner R1", "QA Destroyer R2 [L3]", "Final Verify Gate"])
             models = [c["model"] for c in calls]
-            self.assertEqual(models, ["flash", "pro", "flash", "flash", "pro", "flash"])
+            self.assertEqual(models, ["flash", "inherit", "flash", "flash", "inherit", "flash"])
 
             # Runtime simulation: Phase 1 abort after 2 failed repairs
             p1_calls: list[str] = []
@@ -9421,6 +9422,358 @@ class TestV2283ConvergingQaLoop(unittest.TestCase):
             abort_summary = asyncio.run(ns_abort["main"]())
             self.assertEqual(abort_summary, "QA_LOOP_DONE|converged=False|rounds=0|crit=0|high=0|final_ok=False")
             self.assertEqual(p1_calls, ["Verify Runner", "Verify Fixer #1", "Verify Runner Retry 1", "Verify Fixer #2", "Verify Runner Retry 2"])
+
+
+class TestV2300SotaOssPartialRatchetShardedQa(unittest.TestCase):
+    """v2.30.0: bp_schema=2 OSS_REFS| gate, partial_class_ratchet, sharded incremental QA + --verify-receipt, & file_budget_limits.enabled=false."""
+
+    def test_bp_schema_v2_oss_refs_and_legacy_compat(self) -> None:
+        import blueprint_engine  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            legacy_bp = repo / "BP_LEGACY.md"
+            legacy_bp.write_text(TestSotaBlueprintEngine._valid_blueprint_text(), encoding="utf-8")
+            r_legacy = blueprint_engine.lint_blueprint(legacy_bp, strict=True)
+            self.assertEqual(r_legacy["bp_schema"], 1)
+            self.assertTrue(r_legacy["passed"], r_legacy)
+
+            meta_v2 = (
+                "BP_META|id=BP_OMNISCIENT_SPATIAL|format=full|bp_schema=2|"
+                "domain_vec=dsp-hw:1.00,ai-ml:0.85|door=1-way|tier=T3|status=SEED-v1|h1_wave=W0"
+            )
+            missing_bp = repo / "BP_V2_MISSING.md"
+            missing_bp.write_text(
+                TestSotaBlueprintEngine._valid_blueprint_text(body_override={"meta": meta_v2}),
+                encoding="utf-8",
+            )
+            r_missing = blueprint_engine.lint_blueprint(missing_bp, strict=True)
+            self.assertEqual(r_missing["bp_schema"], 2)
+            self.assertFalse(r_missing["passed"])
+            self.assertEqual(r_missing["metrics"]["oss_refs_valid"], 0)
+            self.assertTrue(any("OSS_REFS|" in b for b in r_missing["blockers"]), r_missing["blockers"])
+
+            bad_lic_bp = repo / "BP_V2_BAD_LIC.md"
+            bad_lic_bp.write_text(
+                TestSotaBlueprintEngine._valid_blueprint_text(
+                    body_override={
+                        "meta": meta_v2,
+                        "sota": "SOTA_SOURCES|kissfft + fftw\nOSS_REFS|fftw|GPL-3.0|https://github.com/FFTW/fftw3|FFT planner radix schedule",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_bad = blueprint_engine.lint_blueprint(bad_lic_bp, strict=True)
+            self.assertFalse(r_bad["passed"])
+            self.assertTrue(any("Unapproved" in b and "GPL-3.0" in b for b in r_bad["blockers"]), r_bad["blockers"])
+
+            valid_v2_bp = repo / "BP_V2_VALID.md"
+            valid_v2_bp.write_text(
+                TestSotaBlueprintEngine._valid_blueprint_text(
+                    body_override={
+                        "meta": meta_v2,
+                        "sota": "SOTA_SOURCES|kissfft\nOSS_REFS|kissfft|BSD-3-Clause|https://github.com/mborgerding/kissfft|Fixed-size FFT radix buffer reuse",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_valid = blueprint_engine.lint_blueprint(valid_v2_bp, strict=True)
+            self.assertEqual(r_valid["bp_schema"], 2)
+            self.assertTrue(r_valid["passed"], r_valid)
+            self.assertEqual(r_valid["metrics"]["oss_refs_valid"], 1)
+            self.assertGreaterEqual(r_valid["score"], 90)
+
+    def test_partial_class_ratchet_aggregate_loc_fields_and_baseline(self) -> None:
+        import fitness_ratchet  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            src = repo / "src"
+            src.mkdir(parents=True)
+            p_core = src / "MainActivity.Core.cs"
+            p_core.write_text(
+                "\n".join([
+                    "namespace Demo;",
+                    "public partial class MainActivity",
+                    "{",
+                    "    private int _count;",
+                    '    private readonly string _tag = "core";',
+                    "    public void Init() { }",
+                    "    // pad 1",
+                    "    // pad 2",
+                    "    // pad 3",
+                    "    // pad 4",
+                    "    // pad 5",
+                    "    // pad 6",
+                    "    // pad 7",
+                    "    // pad 8",
+                    "    // pad 9",
+                    "}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            p_audio = src / "MainActivity.Audio.cs"
+            audio_lines = [
+                "namespace Demo;",
+                "internal sealed partial class MainActivity",
+                "{",
+                "    private bool _muted;",
+                "    public float Gain;",
+                "    public void Mute() { _muted = true; }",
+                "    // pad a",
+                "    // pad b",
+                "    // pad c",
+                "    // pad d",
+                "    // pad e",
+                "    // pad f",
+                "    // pad g",
+                "}",
+            ]
+            p_audio.write_text("\n".join(audio_lines) + "\n", encoding="utf-8")
+
+            prof_breach = {
+                "code_weight_limits": {
+                    "partial_class_ratchet": {
+                        "enabled": True,
+                        "mode": "fail",
+                        "max_aggregate_lines": 20,
+                        "max_partials": 1,
+                        "max_fields": 3,
+                    }
+                }
+            }
+            scan = fitness_ratchet.scan_partial_classes(repo, prof_breach)
+            rec = scan["types"]["MainActivity"]
+            self.assertEqual(rec["partials"], 2)
+            self.assertEqual(rec["lines"], 30)
+            self.assertEqual(rec["fields"], 4)
+            self.assertIn("aggregate_lines(30>20)", rec["breaches"])
+            self.assertIn("partials(2>1)", rec["breaches"])
+            self.assertIn("fields(4>3)", rec["breaches"])
+
+            fails: list[str] = []
+            warns: list[str] = []
+            fitness_ratchet.check_partial_class_ratchet(repo, prof_breach, fails, warns)
+            self.assertEqual(len(fails), 1)
+            self.assertIn("PARTIAL_RATCHET|MainActivity", fails[0])
+            self.assertEqual(warns, [])
+
+            prof_base = {
+                "code_weight_limits": {
+                    "partial_class_ratchet": {
+                        "enabled": True,
+                        "mode": "fail",
+                        "max_aggregate_lines": 20,
+                        "max_partials": 4,
+                        "max_fields": 10,
+                        "baseline": {"MainActivity": {"lines": 30, "partials": 2, "fields": 4}},
+                    }
+                }
+            }
+            fails_b: list[str] = []
+            warns_b: list[str] = []
+            fitness_ratchet.check_partial_class_ratchet(repo, prof_base, fails_b, warns_b)
+            self.assertEqual(fails_b, [])
+
+            p_audio.write_text("\n".join(audio_lines + ["    // +1L growth"]) + "\n", encoding="utf-8")
+            fails_g: list[str] = []
+            warns_g: list[str] = []
+            fitness_ratchet.check_partial_class_ratchet(repo, prof_base, fails_g, warns_g)
+            self.assertEqual(len(fails_g), 1)
+            self.assertIn("baseline_lines(31>30)", fails_g[0])
+
+    def test_qa_gate_sharded_domain_grouping_r2_incremental_and_verify_receipt(self) -> None:
+        import qa_gate  # noqa: E402
+
+        files = [
+            "Cavern/Spatial/Panning.cs",
+            "Cavern/Spatial/Vlb.cs",
+            "CavernSamples/CavernizeAndroid/Views/Main.cs",
+            "tests/SpatialTest.cs",
+        ]
+        callers_map = {
+            "Cavern/Spatial/Panning.cs": ["Cavern/Remapping/Graph.cs", "CavernSamples/CavernizeAndroid/Views/Main.cs"],
+            "CavernSamples/CavernizeAndroid/Views/Main.cs": ["CavernSamples/CavernizeAndroid/MainActivity.cs"],
+        }
+        shards_r1 = qa_gate.build_qa_shards(files, callers_map=callers_map, max_shards=6, round_num=1)
+        self.assertEqual(len(shards_r1), 3)
+        by_dom = {s["domain"]: s for s in shards_r1}
+        self.assertIn("Cavern/Spatial", by_dom)
+        self.assertIn("CavernSamples/CavernizeAndroid/Views", by_dom)
+        self.assertIn("tests", by_dom)
+        self.assertIn("Cavern/Remapping/Graph.cs", by_dom["Cavern/Spatial"]["caller_files"])
+
+        seen_files: set[str] = set()
+        for sh in shards_r1:
+            for fp in sh["files"]:
+                self.assertNotIn(fp, seen_files)
+                seen_files.add(fp)
+
+        shards_r2 = qa_gate.build_qa_shards(
+            files,
+            callers_map=callers_map,
+            max_shards=6,
+            delta_files=["Cavern/Spatial/Panning.cs"],
+            round_num=2,
+        )
+        r2_domains = {s["domain"] for s in shards_r2}
+        self.assertEqual(r2_domains, {"Cavern/Spatial", "CavernSamples/CavernizeAndroid/Views"})
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            receipt_path = repo / "verify_receipt.json"
+            receipt_path.write_text(
+                json.dumps({
+                    "ok": True,
+                    "status": "PASS",
+                    "cmds": ["python3 -B scripts/verify_universal.py --git-stat"],
+                    "summary": "static checks ok",
+                }),
+                encoding="utf-8",
+            )
+            prompt_res = qa_gate.build_cold_context_qa_prompt(
+                "Verify Panning R2 delta",
+                changed_files=files,
+                round_num=2,
+                max_rounds=3,
+                sharded=True,
+                callers_map=callers_map,
+                delta_files=["Cavern/Spatial/Panning.cs"],
+                verify_receipt=receipt_path,
+                ws_root=repo,
+            )
+            self.assertTrue(prompt_res["sharded"])
+            self.assertTrue(prompt_res["incrementalRound"])
+            self.assertEqual(len(prompt_res["shards"]), 2)
+            self.assertTrue(prompt_res["verifyReceipt"]["ok"])
+            self.assertIn("SHARD_PLAN: mode=R2+ incremental delta+callers | shards=2", prompt_res["prompt"])
+            self.assertIn("INCREMENTAL_R2_DELTA: Cavern/Spatial/Panning.cs", prompt_res["prompt"])
+            self.assertIn("VERIFY_RECEIPT|status=PASS", prompt_res["prompt"])
+            self.assertIn("MUST NOT re-run heavy test/build suites", prompt_res["prompt"])
+
+            res_cli = run_script(
+                "plan_tool.py",
+                [
+                    "--workspace", str(repo), "qa", "prompt",
+                    "--goal", "Verify Panning R2 delta",
+                    "--files", ",".join(files),
+                    "--delta-files", "Cavern/Spatial/Panning.cs",
+                    "--callers-json", json.dumps(callers_map),
+                    "--round", "2",
+                    "--sharded",
+                    "--verify-receipt", f"@{receipt_path}",
+                    "--json",
+                ],
+            )
+            self.assertEqual(res_cli.returncode, 0, res_cli.stdout + res_cli.stderr)
+            cli_data = json.loads(res_cli.stdout)
+            self.assertTrue(cli_data["sharded"])
+            self.assertEqual(cli_data["verifyReceipt"]["status"], "PASS")
+            self.assertIn("VERIFY_RECEIPT|status=PASS", cli_data["prompt"])
+
+    def test_meta_governance_file_budget_disabled_passes(self) -> None:
+        import coherence_engine  # noqa: E402
+        import meta_governance  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents" / "docs" / "blueprints").mkdir(parents=True)
+            (repo / ".agents" / "docs" / "archive").mkdir(parents=True)
+            live_pver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+            prof_disabled = {
+                "schema_version": 5,
+                "plugin_version": live_pver,
+                "file_budget_limits": {
+                    "enabled": False,
+                    "warn_files": 950,
+                    "fail_files": 900,
+                    "hard_platform_cap": 800,
+                },
+            }
+            (repo / ".agents" / "planner_profile.json").write_text(json.dumps(prof_disabled), encoding="utf-8")
+            coherence_engine.sync_coherence(repo, docs=False, hub=True, local_only=True)
+
+            audit_disabled = meta_governance.run_gov_audit(repo, profile=prof_disabled)
+            self.assertTrue(audit_disabled["ok"], audit_disabled)
+            self.assertFalse(any("file_budget_limits" in f for f in audit_disabled["fails"]), audit_disabled["fails"])
+
+            prof_enabled = {
+                "schema_version": 5,
+                "plugin_version": live_pver,
+                "file_budget_limits": {
+                    "enabled": True,
+                    "warn_files": 950,
+                    "fail_files": 900,
+                    "hard_platform_cap": 800,
+                },
+            }
+            audit_enabled = meta_governance.run_gov_audit(repo, profile=prof_enabled)
+            self.assertFalse(audit_enabled["ok"])
+            self.assertTrue(any("Invalid file_budget_limits thresholds" in f for f in audit_enabled["fails"]), audit_enabled["fails"])
+
+    def test_no_hydrogen_xhigh_substitute_neon_medium(self) -> None:
+        import planner_guard_delegation as gd  # noqa: E402
+
+        cfg = {
+            "enabled": True,
+            "enforce_google_only": True,
+            "require_explicit_model": True,
+            "prefer_cheap_models": True,
+            "blocked_model_patterns": ["claude", "openai", "gpt-"],
+            "exempt_subagent_types": ["image-generator"],
+            "sub_subagent": {"allow_nesting": True, "allow_medium_tier": True, "swarm_medium_model": "gemini-4-hydrogen-medium"},
+        }
+        self.assertTrue(gd._is_hydrogen_xhigh("gemini-4-hydrogen-xhigh"))
+        self.assertTrue(gd._is_hydrogen_xhigh("GEMINI-4-HYDROGEN-XHIGH"))
+        self.assertFalse(gd._is_hydrogen_xhigh("gemini-4-neon-medium"))
+        self.assertFalse(gd._is_hydrogen_xhigh("gemini-4-hydrogen-medium"))
+
+        for fn, args in (
+            (gd._check_invoke_subagent, {"TypeName": "self", "Model": "gemini-4-hydrogen-xhigh", "Role": "Worker", "Prompt": "Do task"}),
+            (gd._check_swarm, {"action": "add", "name": "w1", "model": "gemini-4-hydrogen-xhigh", "brief": "Do task"}),
+            (gd._check_define_subagent, {"Name": "w1", "Model": "gemini-4-hydrogen-xhigh", "SystemPrompt": "hi"}),
+            (gd._check_define_subagent, {"Name": "w1", "Model": "flash", "SystemPrompt": 'agent(model="gemini-4-hydrogen-xhigh")'}),
+            (gd._check_run_workflow, {"Script": 'async def main():\n    await agent("sub", model="gemini-4-hydrogen-xhigh", prompt="x")\n'}),
+        ):
+            hit = fn(args, cfg)
+            self.assertIsNotNone(hit, (fn.__name__, args))
+            self.assertIn("DENY|no_hydrogen_xhigh", hit[0])
+            self.assertIn("gemini-4-neon-medium", hit[0])
+            self.assertEqual(hit[1], "DENY:no_hydrogen_xhigh")
+
+        self.assertIsNone(gd._check_invoke_subagent({"TypeName": "self", "Model": "gemini-4-neon-medium", "Role": "Worker", "Prompt": "Do task"}, cfg))
+        self.assertIsNone(gd._check_swarm({"action": "add", "name": "w1", "model": "gemini-4-neon-medium", "brief": "Do task"}, cfg))
+        self.assertIsNone(gd._check_define_subagent({"Name": "w1", "Model": "gemini-4-neon-medium", "SystemPrompt": "hi"}, cfg))
+        self.assertIsNone(gd._check_run_workflow({"Script": 'async def main():\n    await agent("sub", model="gemini-4-neon-medium", prompt="x")\n'}, cfg))
+        self.assertTrue(gd._is_google_medium_model("gemini-4-neon-medium", cfg["sub_subagent"]))
+        self.assertIn("gemini-4-neon-medium", gd._ALLOWED_GOOGLE_MODELS)
+
+    def test_ban_pro_xhigh_alias_keeps_hydrogen_medium(self) -> None:
+        import planner_guard_delegation as gd  # noqa: E402
+        import schema_migrations as sm  # noqa: E402
+
+        cfg = sm.resolve_delegation_config(None)
+        self.assertTrue(cfg.get("ban_pro_xhigh_alias"))
+        self.assertEqual(cfg["sub_subagent"]["swarm_medium_model"], "gemini-4-hydrogen-medium")
+
+        for fn, args in (
+            (gd._check_invoke_subagent, {"TypeName": "research", "Role": "Audit [L3]", "Prompt": "audit dsp math", "Model": "pro"}),
+            (gd._check_run_workflow, {"Script": 'async def main():\n    await agent("[L3] audit", schema={"type":"string"}, model="pro")\n'}),
+        ):
+            hit = fn(args, cfg)
+            self.assertIsNotNone(hit, (fn.__name__, args))
+            self.assertIn("DENY|no_pro_xhigh", hit[0])
+            self.assertEqual(hit[1], "DENY:no_pro_xhigh")
+
+        # hydrogen-medium, flash, flash_lite, and annotated inherit stay ALLOWED; hydrogen-xhigh still -> neon-medium
+        self.assertIsNone(gd._check_swarm({"action": "add", "name": "w1", "model": "gemini-4-hydrogen-medium", "brief": "work"}, cfg))
+        self.assertIsNone(gd._check_invoke_subagent({"TypeName": "self", "Role": "Worker", "Prompt": "work", "Model": "flash"}, cfg))
+        self.assertIsNone(gd._check_invoke_subagent({"TypeName": "research", "Role": "Scout", "Prompt": "scan", "Model": "flash_lite"}, cfg))
+        self.assertIsNone(gd._check_invoke_subagent({"TypeName": "research", "Role": "Audit [L3]", "Prompt": "audit dsp math", "Model": "inherit"}, cfg))
+        xh = gd._check_swarm({"action": "add", "name": "w2", "model": "gemini-4-hydrogen-xhigh", "brief": "work"}, cfg)
+        self.assertIsNotNone(xh)
+        self.assertEqual(xh[1], "DENY:no_hydrogen_xhigh")
+        self.assertIn("gemini-4-neon-medium", xh[0])
 
 
 def _stamp_plugin_tests_passed() -> None:

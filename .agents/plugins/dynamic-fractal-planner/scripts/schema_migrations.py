@@ -34,6 +34,22 @@ DEFAULT_CODE_WEIGHT_LIMITS = {
     "warn_lines_all": 2000,
 }
 
+DEFAULT_PARTIAL_CLASS_RATCHET: dict[str, Any] = {
+    "enabled": False,
+    "mode": "observe",
+    "max_aggregate_lines": 2000,
+    "max_partials": 6,
+    "max_fields": 80,
+    "baseline": {},
+}
+
+DEFAULT_FILE_BUDGET_LIMITS: dict[str, Any] = {
+    "enabled": True,
+    "warn_files": 850,
+    "fail_files": 920,
+    "hard_platform_cap": 999,
+}
+
 DEFAULT_MEMORY_WEIGHT_LIMITS = {
     "project_history_max_lines": 150,
     "project_history_max_kb": 28,
@@ -47,6 +63,7 @@ DEFAULT_DELEGATION_CONFIG: dict[str, Any] = {
     "require_explicit_model": True,
     "prefer_cheap_models": True,
     "enforce_google_only": True,
+    "ban_pro_xhigh_alias": True,
     "exempt_subagent_types": ["image-generator"],
     "model_tiers": {
         "trivial": "flash_lite",
@@ -207,6 +224,35 @@ DEFAULT_TOKEN_BUDGET_CONFIG: dict[str, Any] = {
 }
 
 
+def resolve_partial_class_ratchet_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge `code_weight_limits.partial_class_ratchet` onto DEFAULT_PARTIAL_CLASS_RATCHET."""
+    merged = copy.deepcopy(DEFAULT_PARTIAL_CLASS_RATCHET)
+    cw = profile.get("code_weight_limits") if isinstance(profile, dict) else None
+    raw_pcr = cw.get("partial_class_ratchet") if isinstance(cw, dict) else None
+    if not isinstance(raw_pcr, dict):
+        return merged
+    for key, val in raw_pcr.items():
+        if val is None:
+            continue
+        if key == "baseline" and isinstance(val, dict):
+            merged["baseline"] = copy.deepcopy(val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def resolve_file_budget_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge `file_budget_limits` onto DEFAULT_FILE_BUDGET_LIMITS without mutating input."""
+    merged = copy.deepcopy(DEFAULT_FILE_BUDGET_LIMITS)
+    raw_fb = profile.get("file_budget_limits") if isinstance(profile, dict) else None
+    if not isinstance(raw_fb, dict):
+        return merged
+    for key, val in raw_fb.items():
+        if val is not None:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
 def resolve_token_budget_config(profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """Merge profile `token_budget` overrides cleanly onto DEFAULT_TOKEN_BUDGET_CONFIG."""
     merged = copy.deepcopy(DEFAULT_TOKEN_BUDGET_CONFIG)
@@ -350,10 +396,14 @@ def migrate_v3_to_v4(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def migrate_v4_to_v5(data: dict[str, Any]) -> dict[str, Any]:
-    """Losslessly migrate a v4 profile to schema v5 (thin-coordinator delegation & Google-only model routing)."""
+    """Losslessly migrate a v4 profile to schema v5 (delegation, partial ratchet & file budget preserved)."""
     out = copy.deepcopy(data)
     out["schema_version"] = 5
     out["delegation"] = resolve_delegation_config(out)
+    if isinstance(out.get("code_weight_limits"), dict) and isinstance(out["code_weight_limits"].get("partial_class_ratchet"), dict):
+        out["code_weight_limits"]["partial_class_ratchet"] = resolve_partial_class_ratchet_config(out)
+    if isinstance(out.get("file_budget_limits"), dict):
+        out["file_budget_limits"] = copy.deepcopy(out["file_budget_limits"])
     return out
 
 

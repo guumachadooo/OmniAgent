@@ -66,6 +66,7 @@ VERIFY_CHECK_TIERS: dict[str, str] = {
     "file_guards_state": "T0",
     "adversarial_qa_contracts": "T0",
     "file_budget": "T0",
+    "workspace_jail_invariants": "T0",
     # T1: SSOT Parity Contracts & Governance Coherence
     "coherence_local": "T1",
     "meta_gov_t0_anchors": "T1",
@@ -84,6 +85,7 @@ VERIFY_CHECK_TIERS: dict[str, str] = {
     "orphan_calls": "T2",
     "memory_weight": "T2",
     "code_weight": "T2",
+    "partial_class_ratchet": "T2",
 }
 
 GUARD_RULE_TIERS: dict[str, str] = {
@@ -111,6 +113,11 @@ GUARD_RULE_TIERS: dict[str, str] = {
     "terminal_diet_rewrite": "T2",
     "aistudio_shell_shim_guard": "T0",
     "auto_postflight_gate": "T0",
+    "workspace_jail_read": "T0",
+    "workspace_jail_files": "T0",
+    "workspace_jail_command": "T0",
+    "workspace_jail_delegation": "T0",
+    "privacy_guard_read": "T0",
 }
 
 _NON_BLOAT_GUARD_ANOMALIES = frozenset({
@@ -304,6 +311,78 @@ def run_t0_mutation_canary(repo: Path | None = None) -> dict[str, Any]:
         )
         return ok, f"sleep={d_sleep.get('decision')},fast={'--fast' in (d_fast.get('argv') or [])},gate_wired={d_skip.get('skipped')}"
 
+    def _p_jail_read_escape() -> tuple[bool, str]:
+        import workspace_jail  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_jail_canary")
+        ok, _, reason = workspace_jail.resolve_jailed_path(
+            "/etc/passwd", fake_repo, "read", cfg={"enabled": True, "strict": True}
+        )
+        return (not ok), f"ok={ok},reason={reason}"
+
+    def _p_jail_write_tamper() -> tuple[bool, str]:
+        import workspace_jail  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_jail_canary")
+        ok, _, reason = workspace_jail.resolve_jailed_path(
+            ".agents/sandbox.json", fake_repo, "write", cfg={"enabled": True, "strict": True}
+        )
+        return (not ok), f"ok={ok},reason={reason}"
+
+    def _p_jail_cmd_escape() -> tuple[bool, str]:
+        import workspace_jail  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_jail_canary")
+        ok, reason = workspace_jail.check_jailed_command(
+            "python3 -c 'import os'", fake_repo, cfg={"enabled": True, "strict": True}
+        )
+        return (not ok), f"ok={ok},reason={reason}"
+
+    def _p_jail_delegation_escape() -> tuple[bool, str]:
+        import workspace_jail  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_jail_canary")
+        ok, reason = workspace_jail.check_jailed_delegation(
+            "run_workflow", {"ScriptPath": "/etc/passwd"}, fake_repo, cfg={"enabled": True, "strict": True}
+        )
+        return (not ok), f"ok={ok},reason={reason}"
+
+    def _p_host_empty_no_bridge_ahead() -> tuple[bool, str]:
+        import host_context  # noqa: E402
+
+        fake_empty_repo = Path("/nonexistent_t0_empty_host_canary")
+        res = host_context.detect_baton_state(
+            fake_empty_repo, "antigravity-termux", bridge_handoff_path=Path(__file__)
+        )
+        ok = res.get("bridge_ahead") is False
+        return ok, f"bridge_ahead={res.get('bridge_ahead')}"
+
+    def _p_jail_missing_ws() -> tuple[bool, str]:
+        import planner_state  # noqa: E402
+
+        repo_res, missing_ws, _ = planner_state.resolve_workspace_status(
+            {"workspacePaths": ["/nonexistent_t0_missing_ws_xyz"]}
+        )
+        ok = bool(missing_ws) and repo_res.resolve() != _PLUGIN_ROOT.resolve()
+        return ok, f"missing={missing_ws},repo={repo_res}"
+
+    def _p_privacy_vault_shield() -> tuple[bool, str]:
+        import workspace_jail  # noqa: E402
+
+        ok_v, reason = workspace_jail.check_global_privacy_guard(
+            "/root/.anon_vault_test/map.json", Path("/tmp")
+        )
+        return (not ok_v), f"ok={ok_v},reason={reason}"
+
+    def _p_jail_flag_path_bypass() -> tuple[bool, str]:
+        import workspace_jail  # noqa: E402
+
+        fake_repo = Path("/nonexistent_t0_jail_canary")
+        ok_cmd, reason = workspace_jail.check_jailed_command(
+            "grep -f/etc/passwd foo", fake_repo, cfg={"enabled": True, "strict": True}
+        )
+        return (not ok_cmd), f"ok={ok_cmd},reason={reason}"
+
     _run("T0-SECRETS-TOKEN", _p_secret)
     _run("T0-MERGE-CONFLICT", _p_conflict)
     _run("T0-ENV-KEYFILE", _p_env_keyfile)
@@ -314,6 +393,14 @@ def run_t0_mutation_canary(repo: Path | None = None) -> dict[str, Any]:
     _run("T0-WORKFLOW-AST-GUARD", _p_workflow_ast_guard)
     _run("T0-AISTUDIO-SHIP-GATE", _p_aistudio_ship_gate)
     _run("T0-AISTUDIO-AUTO-POSTFLIGHT", _p_aistudio_auto_postflight)
+    _run("T0-JAIL-READ-ESCAPE", _p_jail_read_escape)
+    _run("T0-JAIL-WRITE-TAMPER", _p_jail_write_tamper)
+    _run("T0-JAIL-CMD-ESCAPE", _p_jail_cmd_escape)
+    _run("T0-JAIL-DELEGATION-ESCAPE", _p_jail_delegation_escape)
+    _run("T0-HOST-EMPTY-NO-BRIDGE-AHEAD", _p_host_empty_no_bridge_ahead)
+    _run("T0-JAIL-MISSING-WS", _p_jail_missing_ws)
+    _run("T0-PRIVACY-VAULT-SHIELD", _p_privacy_vault_shield)
+    _run("T0-JAIL-FLAG-PATH-BYPASS", _p_jail_flag_path_bypass)
 
     caught_n = sum(1 for p in probes if p["caught"])
     total_n = len(probes)
@@ -761,8 +848,11 @@ def run_gov_audit(
     if not (int(bp_cfg.get("mini_max_lines") or 35) < int(bp_cfg.get("compact_max_lines") or 65) < int(bp_cfg.get("max_lines") or 350)):
         fails.append("META_GOV|Invalid blueprint format line caps (expected mini < compact < full).")
     fb = prof.get("file_budget_limits") if isinstance(prof.get("file_budget_limits"), dict) else {}
-    if fb and not (int(fb.get("warn_files", 850)) < int(fb.get("fail_files", 920)) <= int(fb.get("hard_cap_files", 999))):
-        fails.append("META_GOV|Invalid file_budget_limits thresholds (expected warn < fail <= cap).")
+    if fb and fb.get("enabled", True):
+        raw_cap = fb.get("hard_platform_cap") if fb.get("hard_platform_cap") is not None else fb.get("hard_cap_files")
+        hard_cap = int(raw_cap if raw_cap is not None else 999)
+        if not (int(fb.get("warn_files", 850)) < int(fb.get("fail_files", 920)) <= hard_cap):
+            fails.append("META_GOV|Invalid file_budget_limits thresholds (expected warn < fail <= cap).")
 
     # 6. Timed WONTFIX registry
     hub_path = repo / coherence_engine.COHERENCE_HUB_REL

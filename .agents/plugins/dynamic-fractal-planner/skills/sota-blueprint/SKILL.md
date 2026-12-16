@@ -12,8 +12,8 @@ description: >-
 > STYLE|lossless symbolic telegraphic EN ONLY (`!articles/copulas/filler`, ops `-> | && || ! w/ w/o`).
 > CLI|`python3 -B ~/.gemini/config/plugins/dynamic-fractal-planner/scripts/plan_tool.py blueprint <cmd>`
 
-<!--AUTO:START:sota-blueprint-domains:sha256=5e295f94f25e-->
-AUTO_SSOT|plugin=v2.28.3|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-ops,security,software,ux-product|formats=mini,compact,full|ssot=scripts/domains.json
+<!--AUTO:START:sota-blueprint-domains:sha256=c096b0a88af8-->
+AUTO_SSOT|plugin=v2.30.1|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-ops,security,software,ux-product|formats=mini,compact,full|ssot=scripts/domains.json
 <!--AUTO:END:sota-blueprint-domains-->
 
 ## Tiered Blueprint Formats (Right-Sized Ceremony & Token-Diet)
@@ -32,11 +32,12 @@ AUTO_SSOT|plugin=v2.28.3|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-op
 
 ### Stage 0 — Reuse-Before-Create, Classify & Scaffold
 1. **Reuse Check:** Run `plan_tool.py blueprint match --prompt "<goal>"` FIRST — if an `ACTIVE`/`PARTIAL` blueprint overlaps (`AMEND`), update it instead of spawning duplicate `BP_*.md` files.
-2. **Classify:** Run `plan_tool.py blueprint classify --prompt "<goal>" --json` -> inspect `recommended_format` (`mini|compact|full`), `domain_vector`, `active_lenses` (`w>=0.3`), `door_type` (`1-way|2-way`), `risk_tier`, & `subagent_topology`.
-3. **Scaffold:** `plan_tool.py blueprint init --title "<Title>" --slug <SLUG> --format <mini|compact|full> --prompt "<goal>"` -> `.agents/docs/blueprints/BP_<SLUG>.md` (zero repeated boilerplate).
+2. **4-Axis Forensic Checkup (brownfield/arch refactors):** Run `plan_tool.py blueprint forensic-checkup --scope "<target>" --domains software dsp-hw` (strictly read-only; audits `UI/State`, `Runtime/HW/Concurrency`, `Data/Portability`, `Real OSS Audit`) before target blueprint authoring.
+3. **Classify:** Run `plan_tool.py blueprint classify --prompt "<goal>" --json` -> inspect `recommended_format` (`mini|compact|full`), `domain_vector`, `active_lenses` (`w>=0.3`), `door_type` (`1-way|2-way`), `risk_tier`, & `subagent_topology`.
+4. **Scaffold:** `plan_tool.py blueprint init --title "<Title>" --slug <SLUG> --format <mini|compact|full> --prompt "<goal>"` -> `.agents/docs/blueprints/BP_<SLUG>.md` (`compact`/`full` emit `bp_schema=2` + `OSS_REFS|` template).
 
 ### Stage 1 — Live SOTA & Strategic Positioning (`full`: parallel `flash` Scouts; `compact`: `<=1 flash`; `mini`: inline)
-- **STORM Gap-Search:** Use `search_web` + `Context7`/`Google Developer Knowledge` MCP + codebase grep to falsify naive/stale defaults and map existing repo modules (`AUDIT_EXISTING`).
+- **STORM Gap-Search & OSS Audit:** Use `search_web` + `Context7`/`Google Developer Knowledge` MCP + codebase grep (`AUDIT_EXISTING`). On `bp_schema=2` (`compact`/`full`), cite `>=1` real `OSS_REFS|<project>|<license>|<url_or_ref>|<pattern_adopted>` w/ approved license (`MIT|Apache-2.0|BSD|BSD-2-Clause|BSD-3-Clause|ISC|MPL-2.0|GPLv3-cleanroom`; raw `GPL`/`GPLv2`/`GPLv3`/`AGPL` rejected).
 - **Wardley & Value Check:** Record `VALUE|` (measurable outcome), `WARDLEY|` (on `full`), and `NON_GOAL|` exclusions (`>=1` `mini`/`compact`, `>=2` `full`).
 
 ### Stage 2 — Blind Anti-Anchoring Morphogenesis (`full`/`1-way`: `>=2x pro [L3]`; `mini`/`compact`: inline)
@@ -55,7 +56,7 @@ AUTO_SSOT|plugin=v2.28.3|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-op
 
 ### Stage 5 — Deterministic Anti-Gaming Popperian Rubric Gate (`score >= 85/100`)
 - Run `plan_tool.py blueprint lint .agents/docs/blueprints/BP_<SLUG>.md --strict`.
-- Enforces: `>=85/100`, `0` `<FILL:...>` placeholders, code-aware pipe parsing (honoring `||` & backticks), clause-local `±90c` weasel-word ban (ignoring `--flags` & backticked symbols), substantive `REJECTED_BECAUSE`, numeric/comparator `KILL` triggers, non-dummy `QAS` oracles, `>600c` line-density warning, and format-specific line/KB caps.
+- Enforces: `>=85/100`, `0` `<FILL:...>` placeholders, `bp_schema>=2` (`compact`/`full`) `OSS_REFS|` + license gate (legacy `bp_schema<2` defaults `1` & stays exempt), code-aware pipe parsing (honoring `||` & backticks), clause-local `±90c` weasel-word ban (ignoring `--flags` & backticked symbols), substantive `REJECTED_BECAUSE`, numeric/comparator `KILL` triggers, non-dummy `QAS` oracles, `>600c` line-density warning, and format-specific line/KB caps.
 
 ### Stage 6 — Lifecycle, Lossless Compaction, Plan Hygiene & Central Hub Sync
 - **Handoff & Transition:** `plan_tool.py blueprint handoff <bp>` -> `plan_tool.py init`; update lifecycle atomically via `plan_tool.py blueprint transition <bp> --status <ACTIVE|PARTIAL|DONE|DEFERRED|SUPERSEDED> [--note "..."] [--superseded-by BP_ID]` (auto-syncs `PLANS_HUB.md`).

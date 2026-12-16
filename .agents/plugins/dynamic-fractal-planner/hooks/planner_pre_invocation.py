@@ -111,6 +111,7 @@ def _run_pre_invocation_inner(t0: float) -> None:
         has_active_turn_plan,
         is_eco_mode_prompt,
         is_real_project_root,
+        is_workspace_jailed,
         load_json,
         load_project_profile,
         normalize_model_key,
@@ -119,12 +120,21 @@ def _run_pre_invocation_inner(t0: float) -> None:
         record_telemetry,
         resolve_extra_requests_rel,
         resolve_planner_mode_info,
-        resolve_repo_root,
+        resolve_workspace_status,
         save_json,
         unique_edited_files,
     )
 
-    repo = resolve_repo_root(payload)
+    repo, missing_ws, _ = resolve_workspace_status(payload)
+    if missing_ws:
+        print(
+            json.dumps(
+                {"injectSteps": [{"systemMessage": {"systemMessage": "WORKSPACE_MISSING|FAIL_CLOSED|all_tools_blocked=1"}}]},
+                ensure_ascii=False,
+            )
+        )
+        return
+    jailed = is_workspace_jailed(repo)
     profile = load_project_profile(repo)
 
     _, task_md, plan_json, hook_file = get_paths(payload)
@@ -308,8 +318,27 @@ def _run_pre_invocation_inner(t0: float) -> None:
     tier = int(triage.get("tier") or 0)
     eco_mode = bool(hook_state.get("eco_mode"))
     plan_ready = has_active_turn_plan(payload, hook_state)
-    plan_cli = PLUGIN_ROOT / "scripts" / "plan_tool.py"
-    doc_mcps = detect_doc_mcps(profile)
+    plan_cli_path = PLUGIN_ROOT / "scripts" / "plan_tool.py"
+    if jailed:
+        try:
+            plan_cli: Path | str = str(plan_cli_path.resolve().relative_to(repo.resolve()))
+        except Exception:
+            plan_cli = "plan_tool.py"
+        try:
+            task_md_ref: Path | str = str(task_md.resolve().relative_to(repo.resolve()))
+        except Exception:
+            task_md_ref = ".agents/.jail_runtime/TASK_PLAN.md"
+        skill_md_ref: Path | str = "skills/dynamic-planner/SKILL.md"
+        dl_cfg = profile.get("doc_lookup") if isinstance(profile.get("doc_lookup"), dict) else {}
+        if dl_cfg.get("enabled") is False:
+            doc_mcps = {"gdk": False, "context7": False}
+        else:
+            doc_mcps = {"gdk": dl_cfg.get("gdk") is True, "context7": dl_cfg.get("context7") is True}
+    else:
+        plan_cli = plan_cli_path
+        task_md_ref = task_md
+        skill_md_ref = PLUGIN_ROOT / "skills" / "dynamic-planner" / "SKILL.md"
+        doc_mcps = detect_doc_mcps(profile)
     doc_targets = list(triage.get("doc_lookup_targets") or [])
     doc_hint_line = format_doc_mcp_hint(doc_targets, doc_mcps)
     from schema_migrations import resolve_token_budget_config  # noqa: E402
@@ -345,6 +374,9 @@ def _run_pre_invocation_inner(t0: float) -> None:
         if session_key:
             _mark_session_seen(session_key)
         return True
+
+    if jailed:
+        _append_within_budget("WORKSPACE_JAIL|STRICT|fail_closed=1", session_key="workspace_jail")
 
     if eco_mode and not hook_state.get("eco_injected"):
         hook_state["eco_injected"] = True
@@ -453,10 +485,9 @@ def _run_pre_invocation_inner(t0: float) -> None:
                 for d in unseen_doms:
                     _mark_session_seen(f"jit:{d}")
         else:
-            skill_md = PLUGIN_ROOT / "skills" / "dynamic-planner" / "SKILL.md"
             inject_lines.append(
                 f"[Planner Triage|T{tier} {triage.get('tier_name')}|mode={mode_tag}|dom={dom_str}|mods={mods}|strat={triage.get('research_strategy')}]\n"
-                f"PHASE 0 FIRST -> follow `{skill_md}` && lock REQs via `python3 {plan_cli} init ...` at `{task_md}`."
+                f"PHASE 0 FIRST -> follow `{skill_md_ref}` && lock REQs via `python3 {plan_cli} init ...` at `{task_md_ref}`."
             )
         if doc_hint_line and not hook_state.get("doc_hint_injected"):
             hook_state["doc_hint_injected"] = True
@@ -502,7 +533,7 @@ def _run_pre_invocation_inner(t0: float) -> None:
     ):
         hook_state["runaway_warned"] = True
         inject_lines.append(
-            f"[PLANNER GUARD|{hook_state['code_reads_without_plan']} reads w/o plan] Run `python3 {plan_cli} init ...` at `{task_md}` NOW."
+            f"[PLANNER GUARD|{hook_state['code_reads_without_plan']} reads w/o plan] Run `python3 {plan_cli} init ...` at `{task_md_ref}` NOW."
         )
 
     # Working-Memory Anchor (strict/active plans, interval=14, open_reqs>=3, suppressed in ECO_MODE)
@@ -729,7 +760,8 @@ def _run_pre_invocation_inner(t0: float) -> None:
 
     # Event-driven auto-migration nudge for outdated project docs (T1+, session-deduped, suppressed in ECO_MODE)
     if (
-        tier >= 1
+        not jailed
+        and tier >= 1
         and not eco_mode
         and not hook_state.get("docs_migrate_nudged")
         and not _is_session_seen("docs_auto_migrate")

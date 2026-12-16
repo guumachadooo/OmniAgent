@@ -31,7 +31,7 @@ from planner_state import extract_symbol_map  # noqa: E402
 from schema_migrations import resolve_delegation_config  # noqa: E402
 
 VALID_TIERS = frozenset({"L0", "L1", "L2", "L3"})
-_TIER_MODEL_MAP = {"L0": "flash_lite", "L1": "flash", "L2": "flash", "L3": "pro"}
+_TIER_MODEL_MAP = {"L0": "flash_lite", "L1": "flash", "L2": "flash", "L3": "inherit"}
 _VALID_DAG_KEYS = frozenset({"deps", "writes", "reads", "locks", "tier"})
 _VALID_MODES = frozenset({"seq", "parallel"})
 
@@ -532,7 +532,8 @@ def _git_common_dir(repo: Path) -> Path:
                 return gd if gd.is_absolute() else (r / gd).resolve()
         except Exception:
             pass
-    fallback = Path(f"/tmp/.agy_leases_{hashlib.sha256(str(r).encode('utf-8', errors='ignore')).hexdigest()[:12]}")
+    import tempfile
+    fallback = Path(tempfile.gettempdir()) / f".agy_leases_{hashlib.sha256(str(r).encode('utf-8', errors='ignore')).hexdigest()[:12]}"
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 
@@ -1233,7 +1234,7 @@ def compile_fanout_schedule(
         c_tier = str(it.get("tier") or (tier if c_writes else "L0")).upper()
         c_tier = "L3" if _has_positive_complex_marker(c_scope) else (c_tier if c_tier in VALID_TIERS else ("L0" if not c_writes else "L1"))
         c_model = str(it.get("model") or _TIER_MODEL_MAP.get(c_tier, "flash"))
-        if c_model not in ("flash_lite", "flash", "pro"):
+        if c_model not in ("flash_lite", "flash", "inherit"):
             c_model = _TIER_MODEL_MAP.get(c_tier, "flash")
         cubicles.append({
             "id": cid, "parent_id": str(it.get("parent_id") or cid), "mode": "flat", "tier": c_tier, "model": c_model,
@@ -1324,14 +1325,14 @@ async def run_stage1_scout(sc):
     return await agent(f"Stage 1 Scout {{sc['id']}} (domains={{','.join(sc['domains'])}}). Brief: {{TARGET_BRIEF}}\\nFORBIDDEN: nested subagents, file edits, or heavy commands.", schema=STAGE1_SCHEMA, role=f"Scout {{sc['id']}}", type_name="self", workspace="inherit", model="flash")
 
 async def run_stage2_solver(sv, synth):
-    return await agent(f"[L3] Blind Stage 2 Solver {{sv['id']}} (axis={{sv['axis']}}; !see_peer).\\nBrief: {{TARGET_BRIEF}}\\nSynthesis: {{json.dumps(synth, ensure_ascii=False)}}\\nFORBIDDEN: nested subagents, file edits, or heavy commands.", schema=STAGE2_SCHEMA, role=f"Solver {{sv['id']}}", type_name="self", workspace="inherit", model="pro")
+    return await agent(f"[L3] Blind Stage 2 Solver {{sv['id']}} (axis={{sv['axis']}}; !see_peer).\\nBrief: {{TARGET_BRIEF}}\\nSynthesis: {{json.dumps(synth, ensure_ascii=False)}}\\nFORBIDDEN: nested subagents, file edits, or heavy commands.", schema=STAGE2_SCHEMA, role=f"Solver {{sv['id']}}", type_name="self", workspace="inherit", model="inherit")
 
 phase("Stage 1: Bounded Scouts (flash)")
 synth = synthesize_stage1(await run_bounded_parallel(SCOUTS, run_stage1_scout, MAX_CONCURRENCY))
-phase("Stage 2: Blind Solvers (pro [L3])")
+phase("Stage 2: Blind Solvers (inherit [L3])")
 masked = mask_stage2_proposals(await run_bounded_parallel(SOLVERS, lambda sv: run_stage2_solver(sv, synth), MAX_CONCURRENCY))
-phase("Stage 3: Cold Red-Team (pro [L3])")
-s3_out = await agent(f"[L3] Cold Red-Team Pre-Mortem (zero builder history). Constraints: {{json.dumps(synth['constraints'], ensure_ascii=False)}}\\nCandidates: {{json.dumps(masked, ensure_ascii=False)}}\\nFORBIDDEN: nested subagents, file edits, or heavy commands.", schema=STAGE3_SCHEMA, role="Cold Red-Team", type_name="self", workspace="inherit", model="pro")
+phase("Stage 3: Cold Red-Team (inherit [L3])")
+s3_out = await agent(f"[L3] Cold Red-Team Pre-Mortem (zero builder history). Constraints: {{json.dumps(synth['constraints'], ensure_ascii=False)}}\\nCandidates: {{json.dumps(masked, ensure_ascii=False)}}\\nFORBIDDEN: nested subagents, file edits, or heavy commands.", schema=STAGE3_SCHEMA, role="Cold Red-Team", type_name="self", workspace="inherit", model="inherit")
 out_d = pathlib.Path(ART_DIR) / "scratch"
 out_d.mkdir(parents=True, exist_ok=True)
 (out_d / "stage13_result.json").write_text(json.dumps({{"synthesis": synth, "masked": masked, "verdict": s3_out}}, ensure_ascii=False, indent=2), encoding="utf-8")

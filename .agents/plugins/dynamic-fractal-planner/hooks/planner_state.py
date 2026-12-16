@@ -13,6 +13,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -238,11 +239,52 @@ def detect_pace_mode(text: str, profile: dict[str, Any] | None = None) -> str:
     return default_pace if default_pace in ("eco", "normal", "turbo") else "turbo"
 
 
+def is_workspace_jailed(repo: Path | None = None) -> bool:
+    """Return True when workspace jail is active (lazy import of `workspace_jail`)."""
+    try:
+        from workspace_jail import is_jail_active
+
+        target_repo = repo
+        if target_repo is None:
+            ws_env = os.environ.get("PLANNER_WORKSPACE_ROOT", "").strip()
+            target_repo = Path(ws_env) if ws_env else None
+        return is_jail_active(target_repo)
+    except Exception:
+        return False
+
+
 def record_telemetry(event: str, meta: dict[str, Any] | None = None) -> None:
-    """Append compact telemetry event to `.metrics.jsonl` (safe no-op during normal plugin tests)."""
+    """Append compact telemetry event to `.metrics.jsonl` (safe no-op during normal plugin tests or jailed)."""
     if os.environ.get("PLANNER_DISABLE_TELEMETRY") == "1":
         return
     metrics_env = os.environ.get("PLANNER_METRICS_FILE", "").strip()
+    state_dir_env = os.environ.get("PLANNER_STATE_DIR", "").strip()
+    jailed = is_workspace_jailed()
+    if state_dir_env or jailed:
+        if not metrics_env:
+            return
+        ws_raw = os.environ.get("PLANNER_WORKSPACE_ROOT", "").strip()
+        if not ws_raw:
+            return
+        try:
+            from workspace_jail import resolve_jailed_path
+
+            ok, resolved_m, _ = resolve_jailed_path(
+                metrics_env,
+                Path(ws_raw),
+                mode="write",
+                cfg={
+                    "enabled": True,
+                    "strict": True,
+                    "allow_read_plugin_ro": False,
+                    "protected_paths": (".agents/sandbox.json", ".git/config", ".git/hooks"),
+                },
+            )
+            if not ok:
+                return
+            metrics_env = resolved_m
+        except Exception:
+            return
     if not metrics_env and os.environ.get("PLANNER_RUNNING_PLUGIN_TESTS") == "1":
         return
     target = Path(metrics_env) if metrics_env else (resolve_plugin_root() / ".metrics.jsonl")
@@ -512,18 +554,61 @@ def is_plugin_path(path_str: str) -> tuple[str, bool]:
     return path_str.replace("\\", "/"), False
 
 
-def resolve_repo_root(payload: dict[str, Any]) -> Path:
-    ws_paths = payload.get("workspacePaths") or []
+def _resolve_existing_candidate(raw: str) -> Path | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    cands = [s]
+    if s.startswith("file://") or "%" in s:
+        unq = unquote(s[7:] if s.startswith("file://") else s)
+        if unq and unq != s:
+            cands.append(unq)
+    for c in cands:
+        try:
+            cand = Path(c).expanduser().resolve()
+            if cand.exists():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def resolve_workspace_status(payload: dict[str, Any]) -> tuple[Path, bool, str]:
+    """Return `(repo_path, is_missing_explicit_workspace, raw_spec)` without falling back to CWD/PLUGIN_ROOT when explicit workspace is missing."""
+    ws_paths = [str(w).strip() for w in (payload.get("workspacePaths") or []) if str(w or "").strip()]
     if ws_paths:
-        cand = Path(ws_paths[0]).expanduser().resolve()
-        if cand.exists():
-            return cand
+        for raw in ws_paths:
+            existing = _resolve_existing_candidate(raw)
+            if existing is not None:
+                return existing, False, ""
+        raw0 = ws_paths[0]
+        raw_clean = unquote(raw0[7:] if raw0.startswith("file://") else raw0)
+        try:
+            missing_p = Path(os.path.abspath(os.path.expanduser(raw_clean)))
+        except OSError:
+            missing_p = Path(raw_clean).expanduser()
+        return missing_p, True, raw0
+
     cwd = (payload.get("cwd") or "").strip()
     if cwd:
-        cand = Path(cwd).expanduser().resolve()
-        if cand.exists():
-            return cand
-    return Path.cwd().resolve()
+        existing_cwd = _resolve_existing_candidate(cwd)
+        if existing_cwd is not None:
+            return existing_cwd, False, ""
+        try:
+            missing_cwd = Path(os.path.abspath(os.path.expanduser(cwd)))
+        except OSError:
+            missing_cwd = Path(cwd).expanduser()
+        return missing_cwd, True, cwd
+
+    return Path.cwd().resolve(), False, ""
+
+
+def is_missing_workspace(payload: dict[str, Any]) -> bool:
+    return resolve_workspace_status(payload)[1]
+
+
+def resolve_repo_root(payload: dict[str, Any]) -> Path:
+    return resolve_workspace_status(payload)[0]
 
 
 def resolve_artifact_dir(payload: dict[str, Any]) -> Path:
@@ -531,6 +616,17 @@ def resolve_artifact_dir(payload: dict[str, Any]) -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
     conv_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("conversationId") or "default")) or "default"
+    state_dir = os.environ.get("PLANNER_STATE_DIR", "").strip()
+    if state_dir:
+        return Path(state_dir).expanduser().resolve() / f"art_{conv_id}"
+    ws_root = os.environ.get("PLANNER_WORKSPACE_ROOT", "").strip()
+    if ws_root and is_workspace_jailed(Path(ws_root)):
+        try:
+            from workspace_jail import get_jail_runtime_dir
+
+            return get_jail_runtime_dir(Path(ws_root)) / f"art_{conv_id}"
+        except Exception:
+            return Path(ws_root).expanduser().resolve() / ".agents" / ".jail_runtime" / f"art_{conv_id}"
     return Path(f"/tmp/.agy_planner_{conv_id}")
 
 
@@ -893,6 +989,11 @@ def get_pending_extra_requests(repo: Path, profile: dict[str, Any] | None = None
 
 def is_real_project_root(repo: Path) -> bool:
     """Return True only when `repo` looks like a real project directory (never /, /tmp, ~, or ~/.gemini/*)."""
+    if is_workspace_jailed(repo):
+        try:
+            return Path(repo).is_dir()
+        except Exception:
+            return False
     try:
         r = repo.expanduser().resolve()
     except Exception:

@@ -334,9 +334,6 @@ def main() -> None:
         tool_name = (tool.get("name") or "").lower()
         args = tool.get("args") or {}
         raw_path = args.get("Path") or args.get("TargetFile") or ""
-        if not raw_path:
-            allow()
-            return
 
         _ensure_paths()
         from planner_state import (  # noqa: E402
@@ -352,13 +349,30 @@ def main() -> None:
             record_doc_file_edit,
             record_telemetry,
             resolve_plugin_root,
-            resolve_repo_root,
+            resolve_workspace_status,
             save_json,
             scan_secrets_and_conflicts,
             unique_edited_files,
         )
 
-        repo = resolve_repo_root(payload)
+        repo, missing_ws, _ = resolve_workspace_status(payload)
+        if missing_ws:
+            reply("deny", "DENY|JAIL:missing_workspace_root", payload=payload, repo=repo)
+            return
+        if not raw_path:
+            allow()
+            return
+        import workspace_jail  # noqa: E402
+
+        ok_priv, priv_reason = workspace_jail.check_global_privacy_guard(raw_path, repo, mode="write")
+        if not ok_priv:
+            reply("deny", priv_reason, payload=payload, repo=repo)
+            return
+
+        ok_jail, _, jail_reason = workspace_jail.resolve_jailed_path(raw_path, repo, mode="write")
+        if not ok_jail:
+            reply("deny", jail_reason, payload=payload, repo=repo)
+            return
         profile = load_project_profile(repo)
 
         # 1. Declarative per-project file guards (e.g., targetSdkVersion="28")
@@ -618,4 +632,7 @@ if __name__ == "__main__":
             record_hook_exception("planner_guard_files.py", exc)
         except Exception:
             pass
-        print('{"decision": "allow"}')
+        if os.environ.get("PLANNER_WORKSPACE_JAIL", "").strip().lower() in ("1", "true", "yes", "strict"):
+            print('{"decision": "deny", "reason": "DENY|JAIL:hook_exception"}')
+        else:
+            print('{"decision": "allow"}')

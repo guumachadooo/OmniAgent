@@ -10,9 +10,9 @@ description: >-
 
 Scripts (`~/.gemini/config/plugins/dynamic-fractal-planner/scripts/`): `plan_tool.py` | `coherence_engine.py` | `meta_governance.py` | `fitness_ratchet.py` | `blueprint_engine.py` | `wave_scheduler.py` | `verify_universal.py` | `log_digest.py` | `repo_map.py`
 
-<!--AUTO:START:dfp-cli-domains:sha256=e983647bebe9-->
-AUTO_SSOT|plugin=v2.28.3|triage_domains=agent-infra,api-backend,build-ci,core-logic,plugin-self,runtime-infra,tests-qa,ui-frontend|verify_checks=23
-AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module|expand-step|start|done|req-verify|pause|status|next|audit|finish|handoff|recon|undo-turn|stats|diagnostics|model-mode|evolve|learn|live-diag|blueprint|wave|qa|coherence|token-audit|closeout|host-classify|preflight|postflight|shims|map|read|exec|host-boot|host-status|host-audit`
+<!--AUTO:START:dfp-cli-domains:sha256=ad3b846c636a-->
+AUTO_SSOT|plugin=v2.30.1|triage_domains=agent-infra,api-backend,build-ci,core-logic,plugin-self,runtime-infra,tests-qa,ui-frontend|verify_checks=25
+AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module|expand-step|start|done|req-verify|pause|status|next|audit|finish|handoff|recon|undo-turn|stats|diagnostics|model-mode|evolve|learn|live-diag|blueprint|wave|qa|coherence|token-audit|closeout|host-classify|preflight|postflight|shims|map|read|exec|jail|host-boot|host-status|host-audit`
 <!--AUTO:END:dfp-cli-domains-->
 
 ## Modes
@@ -41,7 +41,7 @@ AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module
 - **Single Verify Owner (`1-verify-owner`) & Anti-Polling (`!poll`):** Assign ONE verify owner per wave for builds/tests; docs/`flash_lite` subagents are FORBIDDEN from running heavy build/test suites. NEVER poll via `schedule`, repeat `manage_task(status|list)` (<90s), repeat `ps aux | grep` (<120s), or `while/for+sleep` `gh run list|view` loops (`planner_guard_polling.py` + `planner_guard_command.py` block them; bare `run_plugin_tests.py` auto-rewrites to `--fast`) — use reactive wakeup (`NotificationTimeoutSeconds` + empty reply) or blocking `gh run watch --exit-status --compact`.
 - **Subagent Context & Output Diet:** Subagents start fresh (0 parent ctx; `!swarm fork`). Prefer fresh 1-shot subagents per slice (`!reuse` after heavy logs or unrelated tasks; `send_message` ONLY for tiny stateful follow-ups `<=2` turns) && `!cmd-echo` (pass concise symbolic goal + target path/CLI verb ONLY — never paste long bash pipelines for subagent to echo back).
 - **Nested Sub-Subagents (`delegation.sub_subagent`):** When `allow_nesting:true` (default), subagents may spawn nested `invoke_subagent flash_lite`/`flash` || `swarm` `gemini-*-medium` (`gemini-4-hydrogen-medium` w/ `allow_medium_tier:true`) / `gemini-*-low` on non-complex parallel/bulk slices whenever isolating work saves net tokens (`default_model:"flash_lite"`, `swarm_medium_model:"gemini-4-hydrogen-medium"`).
-- **Complexity-Tiered Google-Only Models (`!Claude/!OpenAI/!ChatGPT/!o1-o4`, guarded by `hooks/planner_guard_delegation.py`):**
+- **Complexity-Tiered Google-Only Models (`!Claude/!OpenAI/!ChatGPT/!o1-o4`, `!hydrogen-xhigh -> gemini-4-neon-medium`, guarded by `hooks/planner_guard_delegation.py`):**
   - `L0 (trivial)` -> `flash_lite` / `gemini-*-low` (1-shot grep, file lists, trivial lookups, nested sub-subagents)
   - `L1-L2 (routine)` -> `flash` / `gemini-*-medium` (`gemini-4-hydrogen-medium` on `swarm` non-complex slices w/ `allow_medium_tier:true`; audits, multi-file impl, unit tests, static verify)
   - `L3 (complex)` -> `pro` (arch, DSP/physics, concurrency/races, SOTA preflight; tag `[L3]` on `research`)

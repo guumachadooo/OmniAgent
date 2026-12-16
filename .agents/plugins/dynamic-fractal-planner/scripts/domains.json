@@ -161,7 +161,14 @@
         ["Stateless/Edge vs Stateful/Centralized", "Stateless Edge", "Centralized State"],
         ["OSS/Commodity vs Custom Core", "Battle-Tested OSS", "Custom Differentiator"]
       ],
-      "probe_hint": "pytest / unit contract tests + schema compat fixture"
+      "probe_hint": "pytest / unit contract tests + schema compat fixture",
+      "forensic_cues": [
+        "UI/State: aggregate partial/God-Class LOC + field fan-out; separate View from State/Controller.",
+        "Runtime/HW/Concurrency: audit lifecycle, locks/races, IPC/worker boundaries & OOM ceilings.",
+        "Data/Portability: verify schema lineage, migrations, nullability & platform-agnostic core.",
+        "Real OSS Audit: cite >=2 OSS refs w/ MIT|Apache-2.0|BSD|ISC|MPL-2.0|GPLv3-cleanroom."
+      ],
+      "oss_ref_cues": "Audit production OSS repos for state/DI/storage patterns; log OSS_REFS|<project>|<license>|<url_or_ref>|<pattern_adopted>."
     },
     "dsp-hw": {
       "keywords": [
@@ -175,7 +182,14 @@
         ["Physics/Analytical Math vs Learned Neural", "Analytical Physics/DSP", "Invariant Neural Model"],
         ["Offline Precompute vs Real-Time Control", "Offline Track/Prep Plane", "Hard-RT Zero-Alloc Plane"]
       ],
-      "probe_hint": "Offline synthetic golden-bench SNR/ERLE/WCET + 0-alloc static audit"
+      "probe_hint": "Offline synthetic golden-bench SNR/ERLE/WCET + 0-alloc static audit",
+      "forensic_cues": [
+        "UI/State: decouple meter/canvas/preset UI from RT audio engine state.",
+        "Runtime/HW/Concurrency: verify 0-alloc/0-lock RT block path, AudioFocus, USB/BT route hooks & WCET.",
+        "Data/Portability: keep DSP kernels pure portable C#/C/SIMD separate from Android/OS glue.",
+        "Real OSS Audit: inspect Media3/Oboe/JamesDSP/Echo patterns; clean-room GPLv3 refs as GPLv3-cleanroom."
+      ],
+      "oss_ref_cues": "Benchmark real audio OSS (Media3/Oboe/clean-room DSP); reject raw GPL/AGPL copy-paste via GPLv3-cleanroom."
     },
     "ai-ml": {
       "keywords": [

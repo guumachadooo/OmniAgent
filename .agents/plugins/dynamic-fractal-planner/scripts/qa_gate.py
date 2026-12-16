@@ -6,7 +6,7 @@ Provides:
 1. Frozen "1 bug = 1 permanent automated test first" regression contract schema & offline verifier.
 2. Blocking QA Gate verdict evaluator (`CRITICAL=0, HIGH=0, GEOM=0, EXIT_CRASH_NEW=0, P95<=12ms, CONTRACTS=0`).
 3. Isolated Cold-Context Adversarial QA subagent prompt builder + converging Fixer loop (zero builder rationale / chat leakage).
-4. CLI (`plan_tool.py qa {status|verify-contracts|gate|prompt|fix-prompt|emit-loop|add-contract}`).
+4. CLI (`plan_tool.py qa {status|verify-contracts|gate|shards|prompt|fix-prompt|emit-loop|add-contract}`).
 """
 
 from __future__ import annotations
@@ -426,6 +426,339 @@ def evaluate_qa_gate(
     }
 
 
+def _norm_qa_path(path_str: Any) -> str:
+    return str(path_str or "").replace("\\", "/").strip().lstrip("./")
+
+
+def infer_qa_domain(path_str: str) -> str:
+    """Infer a deterministic domain/subsystem boundary label from a file path."""
+    norm = _norm_qa_path(path_str)
+    parts = [seg for seg in norm.split("/") if seg]
+    if len(parts) <= 1:
+        return "root"
+    dirs = parts[:-1]
+    if len(dirs) == 1:
+        return dirs[0]
+    if dirs[0] == ".agents" and len(dirs) >= 4 and dirs[1] == "plugins":
+        return "/".join(dirs[:4])
+    if dirs[0].lower() in {"cavernsamples", "src", "packages", "apps", "modules"} and len(dirs) >= 3:
+        return "/".join(dirs[:3])
+    return "/".join(dirs[:2])
+
+
+def _load_callers_map(raw: Any, ws_root: Path | None = None) -> dict[str, list[str]]:
+    """Parse callers_map from dict, inline JSON, @file path, or file path."""
+    if not raw:
+        return {}
+    data: Any = raw
+    if isinstance(raw, Path):
+        if not raw.is_file():
+            raise FileNotFoundError(f"callers_json file not found: {raw}")
+        data = json.loads(raw.read_text(encoding="utf-8"))
+    elif isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return {}
+        if txt.startswith("@"):
+            ref = txt[1:].strip()
+            fp = Path(ref) if Path(ref).is_absolute() else ((ws_root or Path.cwd()) / ref)
+            if not fp.is_file():
+                raise FileNotFoundError(f"callers_json file not found: {fp}")
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        elif txt.startswith("{"):
+            data = json.loads(txt)
+        else:
+            fp = Path(txt) if Path(txt).is_absolute() else ((ws_root or Path.cwd()) / txt)
+            if not fp.is_file():
+                raise FileNotFoundError(f"callers_json file not found: {fp}")
+            data = json.loads(fp.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("callers_map must be a JSON object mapping file -> list[caller].")
+    out: dict[str, list[str]] = {}
+    for k, v in data.items():
+        nk = _norm_qa_path(k)
+        if not nk:
+            continue
+        vals = [v] if isinstance(v, str) else list(v or [])
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for item in vals:
+            nc = _norm_qa_path(item)
+            if nc and nc != nk and nc not in seen:
+                seen.add(nc)
+                cleaned.append(nc)
+        if cleaned:
+            out[nk] = cleaned
+    return out
+
+
+def _common_domain_parent(dom_a: str, dom_b: str) -> str:
+    pa = [p for p in dom_a.split("/") if p]
+    pb = [p for p in dom_b.split("/") if p]
+    shared: list[str] = []
+    for x, y in zip(pa, pb):
+        if x != y:
+            break
+        shared.append(x)
+    return "/".join(shared)
+
+
+def select_qa_shards_for_round(
+    shards: list[dict[str, Any]],
+    delta_files: list[str] | tuple[str, ...] | None = None,
+    callers_map: dict[str, list[str] | tuple[str, ...] | set[str]] | None = None,
+    round_num: int = 1,
+) -> list[dict[str, Any]]:
+    """Return full shards on R1, or incremental delta + caller-impacted shards on R2+."""
+    r_num = max(1, int(round_num))
+    if r_num < 2 or not delta_files:
+        return list(shards)
+    norm_delta = [_norm_qa_path(f) for f in delta_files if _norm_qa_path(f)]
+    if not norm_delta:
+        return list(shards)
+    impacted: set[str] = set(norm_delta)
+    norm_callers: dict[str, list[str]] = {}
+    for k, v in (callers_map or {}).items():
+        nk = _norm_qa_path(k)
+        if nk:
+            norm_callers[nk] = [_norm_qa_path(c) for c in ([v] if isinstance(v, str) else list(v or [])) if _norm_qa_path(c)]
+    for df in norm_delta:
+        for caller in norm_callers.get(df, []):
+            impacted.add(caller)
+    selected = [copy.deepcopy(s) for s in shards if set(s.get("files") or []) & impacted]
+    return selected
+
+
+def build_qa_shards(
+    changed_files: list[str] | tuple[str, ...] | None,
+    callers_map: dict[str, list[str] | tuple[str, ...] | set[str]] | None = None,
+    max_shards: int = 6,
+    *,
+    delta_files: list[str] | tuple[str, ...] | None = None,
+    round_num: int = 1,
+) -> list[dict[str, Any]]:
+    """Group changed files + immediate callers by domain boundary into disjoint QA shards."""
+    m_shards = max(1, int(max_shards))
+    r_num = max(1, int(round_num))
+
+    norm_changed: list[str] = []
+    seen_changed: set[str] = set()
+    for f in (changed_files or []):
+        nf = _norm_qa_path(f)
+        if nf and nf not in seen_changed:
+            seen_changed.add(nf)
+            norm_changed.append(nf)
+    norm_delta: list[str] = []
+    for f in (delta_files or []):
+        nf = _norm_qa_path(f)
+        if nf:
+            norm_delta.append(nf)
+            if r_num >= 2 and nf not in seen_changed:
+                seen_changed.add(nf)
+                norm_changed.append(nf)
+    if not norm_changed:
+        return []
+
+    norm_callers: dict[str, list[str]] = {}
+    for k, v in (callers_map or {}).items():
+        nk = _norm_qa_path(k)
+        if not nk:
+            continue
+        vals = [v] if isinstance(v, str) else list(v or [])
+        c_list: list[str] = []
+        c_seen: set[str] = set()
+        for item in vals:
+            nc = _norm_qa_path(item)
+            if nc and nc != nk and nc not in c_seen:
+                c_seen.add(nc)
+                c_list.append(nc)
+        if c_list:
+            norm_callers[nk] = c_list
+
+    buckets: dict[str, dict[str, Any]] = {}
+    file_to_domain: dict[str, str] = {}
+    for nf in norm_changed:
+        dom = infer_qa_domain(nf)
+        file_to_domain[nf] = dom
+        if dom not in buckets:
+            buckets[dom] = {"domain": dom, "domains": [dom], "changed_files": [], "caller_files": []}
+        buckets[dom]["changed_files"].append(nf)
+
+    # Assign each external immediate caller to at most one domain shard (most-referenced, then domain order).
+    caller_votes: dict[str, dict[str, int]] = {}
+    for nf in norm_changed:
+        dom = file_to_domain[nf]
+        for caller in norm_callers.get(nf, []):
+            if caller in seen_changed:
+                continue
+            votes = caller_votes.setdefault(caller, {})
+            votes[dom] = votes.get(dom, 0) + 1
+
+    domain_order = {dom: idx for idx, dom in enumerate(buckets.keys())}
+    for caller in sorted(caller_votes.keys()):
+        votes = caller_votes[caller]
+        winner = min(votes.keys(), key=lambda d: (-votes[d], domain_order.get(d, 0), d))
+        buckets[winner]["caller_files"].append(caller)
+
+    bucket_list = list(buckets.values())
+    while len(bucket_list) > m_shards:
+        best_pair: tuple[int, int, str] | None = None
+        best_indices: tuple[int, int] = (0, 1)
+        for i in range(len(bucket_list)):
+            for j in range(i + 1, len(bucket_list)):
+                ba, bb = bucket_list[i], bucket_list[j]
+                parent = _common_domain_parent(ba["domain"], bb["domain"])
+                parent_bonus = 0 if parent else 1
+                size_a = len(ba["changed_files"]) + len(ba["caller_files"])
+                size_b = len(bb["changed_files"]) + len(bb["caller_files"])
+                score = (parent_bonus, size_a + size_b, f"{ba['domain']}|{bb['domain']}")
+                if best_pair is None or score < best_pair:
+                    best_pair = score
+                    best_indices = (i, j)
+        i, j = best_indices
+        ba, bb = bucket_list[i], bucket_list[j]
+        parent = _common_domain_parent(ba["domain"], bb["domain"])
+        merged_dom = parent or ba["domain"]
+        merged_domains = sorted(set(ba["domains"]) | set(bb["domains"]))
+        merged_changed = list(dict.fromkeys(ba["changed_files"] + bb["changed_files"]))
+        merged_callers = list(dict.fromkeys(ba["caller_files"] + bb["caller_files"]))
+        bucket_list[i] = {
+            "domain": merged_dom,
+            "domains": merged_domains,
+            "changed_files": merged_changed,
+            "caller_files": merged_callers,
+        }
+        bucket_list.pop(j)
+
+    shards: list[dict[str, Any]] = []
+    for idx, b in enumerate(bucket_list, 1):
+        changed_part = list(b["changed_files"])
+        caller_part = [c for c in b["caller_files"] if c not in set(changed_part)]
+        shards.append({
+            "shard_id": f"QA_SHARD_{idx}",
+            "domain": b["domain"],
+            "domains": list(b["domains"]),
+            "changed_files": changed_part,
+            "caller_files": caller_part,
+            "files": changed_part + caller_part,
+        })
+
+    if r_num >= 2 and norm_delta:
+        return select_qa_shards_for_round(shards, delta_files=norm_delta, callers_map=norm_callers, round_num=r_num)
+    return shards
+
+
+def parse_verify_receipt(
+    verify_receipt: str | Path | dict[str, Any] | None,
+    ws_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Parse an offloaded verify receipt from dict, file path, @path, inline JSON, or raw string."""
+    if verify_receipt is None:
+        return None
+    raw_obj: Any = verify_receipt
+    source = "inline"
+    if isinstance(verify_receipt, Path):
+        if not verify_receipt.is_file():
+            return None
+        source = str(verify_receipt.name)
+        text = verify_receipt.read_text(encoding="utf-8", errors="ignore").strip()
+        if not text:
+            return None
+        raw_obj = json.loads(text) if text.lstrip().startswith("{") else text
+    elif isinstance(verify_receipt, str):
+        txt = verify_receipt.strip()
+        if not txt:
+            return None
+        if txt.startswith("@"):
+            ref = txt[1:].strip()
+            fp = Path(ref) if Path(ref).is_absolute() else ((ws_root or Path.cwd()) / ref)
+            if not fp.is_file():
+                raise FileNotFoundError(f"verify receipt file not found: {fp}")
+            source = fp.name
+            text = fp.read_text(encoding="utf-8", errors="ignore").strip()
+            raw_obj = json.loads(text) if text.lstrip().startswith("{") else text
+        elif txt.lstrip().startswith("{"):
+            source = "json"
+            try:
+                raw_obj = json.loads(txt)
+            except json.JSONDecodeError:
+                raw_obj = txt
+        else:
+            cand = Path(txt) if Path(txt).is_absolute() else ((ws_root or Path.cwd()) / txt)
+            if "\n" not in txt and len(txt) <= 260 and cand.is_file():
+                source = cand.name
+                text = cand.read_text(encoding="utf-8", errors="ignore").strip()
+                if not text:
+                    return None
+                if text.lstrip().startswith("{"):
+                    try:
+                        raw_obj = json.loads(text)
+                    except json.JSONDecodeError:
+                        raw_obj = text
+                else:
+                    raw_obj = text
+            else:
+                raw_obj = txt
+
+    if isinstance(raw_obj, dict):
+        cmds_raw = (
+            raw_obj.get("cmds")
+            or raw_obj.get("commands")
+            or raw_obj.get("suites")
+            or raw_obj.get("verified_cmds")
+            or raw_obj.get("verify_cmds")
+            or ([] if not raw_obj.get("cmd") else [raw_obj.get("cmd")])
+        )
+        cmds = [str(c).strip() for c in ([cmds_raw] if isinstance(cmds_raw, str) else list(cmds_raw or [])) if str(c).strip()]
+        if "ok" in raw_obj:
+            ok = bool(raw_obj.get("ok"))
+        elif "passed" in raw_obj:
+            ok = bool(raw_obj.get("passed"))
+        else:
+            ok = str(raw_obj.get("status") or "PASS").strip().upper() not in {"FAIL", "FAILED", "ERROR"}
+        status = str(raw_obj.get("status") or ("PASS" if ok else "FAIL")).strip().upper()
+        src = str(raw_obj.get("source") or source).strip() or "offloaded"
+        summary = str(raw_obj.get("summary") or raw_obj.get("explicit_receipt") or raw_obj.get("detail") or "").strip()
+        return {
+            "present": True,
+            "ok": ok,
+            "status": status,
+            "cmds": cmds,
+            "summary": summary[:220],
+            "source": src,
+        }
+
+    s_txt = " ".join(str(raw_obj).splitlines()).strip()
+    if not s_txt:
+        return None
+    ok = "FAIL" not in s_txt.upper()
+    return {
+        "present": True,
+        "ok": ok,
+        "status": "PASS" if ok else "FAIL",
+        "cmds": [],
+        "summary": s_txt[:220],
+        "source": source,
+    }
+
+
+def format_verify_receipt_lines(receipt: dict[str, Any] | None) -> list[str]:
+    """Render concise VERIFY_RECEIPT| lines prohibiting redundant heavy suite re-runs."""
+    if not receipt or not receipt.get("present"):
+        return []
+    cmds = [str(c).strip() for c in (receipt.get("cmds") or []) if str(c).strip()]
+    summary = str(receipt.get("summary") or "").strip()
+    cmds_desc = "; ".join(cmds[:6]) if cmds else (summary[:160] or "pre-verified_suite")
+    head = f"VERIFY_RECEIPT|status={receipt.get('status', 'PASS')}|source={receipt.get('source', 'offloaded')}|cmds={cmds_desc}"
+    if cmds and summary:
+        head += f"|summary={summary[:100]}"
+    return [
+        head,
+        f"FORBIDDEN: Destroyer `pro` [L3] cubicles MUST NOT re-run heavy test/build suites already verified in VERIFY_RECEIPT ({cmds_desc}). "
+        "Focus strictly on targeted semantic/adversarial code inspection, edge/race analysis, & frozen contract checks.",
+    ]
+
+
 def build_cold_context_qa_prompt(
     goal: str | Path = "",
     changed_files: list[str] | None = None,
@@ -434,6 +767,15 @@ def build_cold_context_qa_prompt(
     contracts_count: int = 0,
     round_num: int = 1,
     max_rounds: int = 3,
+    *,
+    sharded: bool = False,
+    shard_id: str = "",
+    shard_domain: str = "",
+    callers_map: dict[str, list[str] | tuple[str, ...] | set[str]] | None = None,
+    delta_files: list[str] | None = None,
+    max_shards: int = 6,
+    verify_receipt: str | Path | dict[str, Any] | None = None,
+    ws_root: Path | None = None,
 ) -> dict[str, Any]:
     """Generate a strictly isolated Cold-Context Adversarial QA Destroyer prompt.
 
@@ -448,11 +790,18 @@ def build_cold_context_qa_prompt(
         clean_goal = f"Verify workspace `{goal.name}` changes without regressions."
     else:
         clean_goal = str(goal or "").strip() or "Verify changed product flows without regressions."
-    files = [str(f).replace("\\", "/").strip() for f in (changed_files or []) if str(f).strip()]
+    files = [_norm_qa_path(f) for f in (changed_files or []) if _norm_qa_path(f)]
+    norm_delta = [_norm_qa_path(f) for f in (delta_files or []) if _norm_qa_path(f)]
     acc = [str(a).strip() for a in (acceptance_criteria or []) if str(a).strip()]
     gate_cmd = str(cfg.get("gate_command") or "").strip()
     contracts_file = str(cfg.get("contracts_file") or DEFAULT_ADVERSARIAL_QA_CONFIG["contracts_file"])
     model_tier = str(cfg.get("destroyer_model_tier") or "flash").strip() or "flash"
+    parsed_receipt = parse_verify_receipt(verify_receipt, ws_root=ws_root)
+    shards: list[dict[str, Any]] = (
+        build_qa_shards(files, callers_map=callers_map, max_shards=max_shards, delta_files=norm_delta, round_num=r_num)
+        if (sharded and not shard_id and files)
+        else []
+    )
 
     thresh_str = (
         f"CRITICAL<={int(cfg.get('max_critical', 0))}, "
@@ -474,11 +823,27 @@ def build_cold_context_qa_prompt(
             lines.append(f"  {idx}. {item}")
     if files:
         lines.append("CHANGED_FILES: " + ", ".join(files[:20]))
+    if sharded:
+        mode_lbl = "R2+ incremental delta+callers" if r_num >= 2 else "R1 full domain-sharded"
+        if shard_id or shard_domain:
+            lines.append(f"SHARD_CONTEXT: id={shard_id or 'QA_SHARD_1'} | domain={shard_domain or 'all'} | mode={mode_lbl}")
+            lines.append("SHARD_BOUNDARY: Audit ONLY files in this shard + immediate callers; do NOT drift into sibling disjoint shards.")
+        elif shards:
+            lines.append(f"SHARD_PLAN: mode={mode_lbl} | shards={len(shards)}")
+            for sh in shards[:8]:
+                lines.append(f"  - {sh['shard_id']} ({sh['domain']}): {', '.join(sh['files'][:10])}")
+        else:
+            lines.append(f"SHARD_MODE: {mode_lbl}")
+    if r_num >= 2 and norm_delta:
+        lines.append("INCREMENTAL_R2_DELTA: " + ", ".join(norm_delta[:20]))
+    for r_line in format_verify_receipt_lines(parsed_receipt):
+        lines.append(r_line)
     lines.append(
         f"FROZEN_CONTRACTS: `{contracts_file}` ({contracts_count} registered). "
         "ENFORCE 1-bug=1-test-first: every newly discovered defect MUST be recorded as a permanent contract before fixing."
     )
-    if gate_cmd:
+    receipt_cmds_blob = " ".join(parsed_receipt.get("cmds") or []) if parsed_receipt else ""
+    if gate_cmd and gate_cmd not in receipt_cmds_blob:
         lines.append(f"EXEC_GATE_CMD: `{gate_cmd}`")
     lines.append(f"BLOCKING_THRESHOLDS: {thresh_str}")
     lines.append(
@@ -497,6 +862,12 @@ def build_cold_context_qa_prompt(
         "stripBuilderHistory": True,
         "round": r_num,
         "maxRounds": m_rounds,
+        "sharded": bool(sharded),
+        "shardId": str(shard_id or ""),
+        "shardDomain": str(shard_domain or ""),
+        "incrementalRound": r_num >= 2,
+        "shards": shards,
+        "verifyReceipt": parsed_receipt,
         "recommendedModelTier": model_tier,
         "thresholds": thresh_str,
         "gateCommand": gate_cmd,
@@ -551,6 +922,24 @@ def _default_qa_loop_cmds(repo: Path, profile: dict[str, Any]) -> tuple[list[str
     return verify_cmds, final_cmds
 
 
+def _expand_file_args(raw_items: list[str] | tuple[str, ...] | None) -> list[str]:
+    out: list[str] = []
+    for item in (raw_items or []):
+        for part in str(item or "").split(","):
+            norm = _norm_qa_path(part)
+            if norm:
+                out.append(norm)
+    return list(dict.fromkeys(out))
+
+
+def _resolve_receipt_arg(verify_receipt: str | Path | dict[str, Any] | None) -> str:
+    if verify_receipt is None:
+        return ""
+    if isinstance(verify_receipt, dict):
+        return json.dumps(verify_receipt, ensure_ascii=False)
+    return str(verify_receipt).strip()
+
+
 def emit_converging_qa_workflow(
     repo_root: Path | str,
     out_path: Path | str,
@@ -562,6 +951,10 @@ def emit_converging_qa_workflow(
     scope_files: list[str] | None = None,
     acceptance_criteria: list[str] | None = None,
     artifact_dir: Path | str | None = None,
+    sharded: bool = False,
+    verify_receipt: str | Path | dict[str, Any] | None = None,
+    callers_map: dict[str, list[str] | tuple[str, ...] | set[str]] | None = None,
+    max_shards: int = 6,
 ) -> Path:
     """Emit a `_WorkflowAstAuditor`-clean `run_workflow` script executing the converging QA loop off-coordinator."""
     repo = Path(repo_root).expanduser().resolve()
@@ -577,11 +970,22 @@ def emit_converging_qa_workflow(
     v_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()] or def_verify
     f_cmds = [str(c).strip() for c in (final_cmds or []) if str(c).strip()] or def_final
     m_rounds = max(1, int(max_rounds))
+    m_shards = max(1, int(max_shards))
     clean_goal = str(goal or "").strip() or "Verify workspace changes without regressions."
-    clean_scope = [str(f).replace("\\", "/").strip() for f in (scope_files or []) if str(f).strip()]
+    clean_scope = _expand_file_args(scope_files)
     clean_acc = [str(a).strip() for a in (acceptance_criteria or []) if str(a).strip()]
+    clean_callers = _load_callers_map(callers_map, ws_root=repo) if callers_map else {}
+    clean_receipt = _resolve_receipt_arg(verify_receipt)
     plan_cli = str((SCRIPTS_DIR / "plan_tool.py").resolve())
     art_default = str(Path(artifact_dir).expanduser().resolve()) if artifact_dir else str(out.parent)
+
+    try:
+        from wave_scheduler import is_termux_constrained  # noqa: E402
+
+        termux_cap = bool(is_termux_constrained(repo))
+    except Exception:
+        termux_cap = False
+    max_conc = max(1, min(m_shards, 2)) if termux_cap else m_shards
 
     extra_prompt_toks: list[str] = []
     if clean_scope:
@@ -590,9 +994,17 @@ def emit_converging_qa_workflow(
     for acc_item in clean_acc:
         extra_prompt_toks.append("--acceptance")
         extra_prompt_toks.append(acc_item)
+    if clean_receipt:
+        extra_prompt_toks.extend(["--verify-receipt", clean_receipt])
     extra_prompt_args_src = (", " + ", ".join(repr(t) for t in extra_prompt_toks)) if extra_prompt_toks else ""
+    acc_args_toks: list[str] = []
+    for acc_item in clean_acc:
+        acc_args_toks.append("--acceptance")
+        acc_args_toks.append(acc_item)
+    acc_args_src = (", " + ", ".join(repr(t) for t in acc_args_toks)) if acc_args_toks else ""
 
-    script = f'''#!/usr/bin/env python3
+    if not sharded:
+        script = f'''#!/usr/bin/env python3
 """Auto-generated Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`)."""
 import json, os, pathlib, subprocess, sys, tempfile
 
@@ -730,7 +1142,7 @@ async def main():
                 role=f"QA Destroyer R{{r}} [L3]",
                 type_name="self",
                 workspace="inherit",
-                model="pro",
+                model="inherit",
             )
             verdict = str((d_res or {{}}).get("verdict") or "FAIL").strip().upper()
             crit = int((d_res or {{}}).get("crit") or 0)
@@ -780,6 +1192,336 @@ async def main():
             )
             if not rv_ok:
                 log(f"QA_ROUND|r={{r}}|reverify=FAILED")
+
+    phase("Phase 3: Final Verify Gate")
+    final_ok, _ = await _run_verify_with_repair("Phase 3 Final Verify Gate", FINAL_CMDS, "Final Verify Gate", "Final Verify Fixer", 1)
+    return f"QA_LOOP_DONE|converged={{converged}}|rounds={{rounds_run}}|crit={{last_crit}}|high={{last_high}}|final_ok={{bool(final_ok)}}"
+
+
+_QA_SUMMARY = await main()
+print(_QA_SUMMARY)
+log(_QA_SUMMARY)
+_QA_SUMMARY
+'''
+    else:
+        script = f'''#!/usr/bin/env python3
+"""Auto-generated Sharded Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`, `max_shards={m_shards}`)."""
+import json, os, pathlib, subprocess, sys, tempfile
+
+REPO_ROOT = {json.dumps(str(repo))}
+PLAN_CLI = {json.dumps(plan_cli)}
+DEFAULT_ART_DIR = {json.dumps(art_default)}
+QA_GOAL = {json.dumps(clean_goal)}
+SCOPE_FILES = {repr(clean_scope)}
+CALLERS_MAP = {repr(clean_callers)}
+VERIFY_CMDS = {repr(v_cmds)}
+FINAL_CMDS = {repr(f_cmds)}
+VERIFY_RECEIPT = {json.dumps(clean_receipt)}
+MAX_ROUNDS = {m_rounds}
+MAX_SHARDS = {m_shards}
+MAX_CONCURRENCY = {max_conc}
+
+VERIFY_SCHEMA = {{
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {{
+        "ok": {{"type": "boolean"}},
+        "failed_cmd": {{"type": "string"}},
+        "error_summary": {{"type": "string"}},
+        "touched_files": {{"type": "array", "items": {{"type": "string"}}}},
+    }},
+    "required": ["ok", "failed_cmd", "error_summary", "touched_files"],
+}}
+
+FIXER_SCHEMA = {{
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {{
+        "ok": {{"type": "boolean"}},
+        "fixed_ids": {{"type": "array", "items": {{"type": "string"}}}},
+        "files_modified": {{"type": "array", "items": {{"type": "string"}}}},
+        "summary": {{"type": "string"}},
+    }},
+    "required": ["ok", "fixed_ids", "files_modified", "summary"],
+}}
+
+DESTROYER_SCHEMA = {{
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {{
+        "verdict": {{"type": "string", "enum": ["PASS", "FAIL"]}},
+        "crit": {{"type": "integer", "minimum": 0}},
+        "high": {{"type": "integer", "minimum": 0}},
+        "med": {{"type": "integer", "minimum": 0}},
+        "findings": {{"type": "string"}},
+        "scope_files": {{"type": "array", "items": {{"type": "string"}}}},
+    }},
+    "required": ["verdict", "crit", "high", "med", "findings", "scope_files"],
+}}
+
+
+def _plan_env():
+    art = os.environ.get("PLANNER_ARTIFACT_DIR") or os.environ.get("CAVERN_ARTIFACT_DIR") or DEFAULT_ART_DIR
+    return {{**os.environ, "PLANNER_ARTIFACT_DIR": art, "CAVERN_ARTIFACT_DIR": art, "PLANNER_WORKSPACE_ROOT": REPO_ROOT}}
+
+
+async def run_sharded_parallel(items, fn):
+    out = []
+    for i in range(0, len(items), MAX_CONCURRENCY):
+        out.extend(await parallel(items[i : i + MAX_CONCURRENCY], fn))
+    return out
+
+
+async def run_shard_destroyer(shard, r_num, receipt_file_path):
+    sid = str(shard.get("shard_id") or "QA_SHARD_1")
+    sdom = str(shard.get("domain") or "all")
+    sfiles = [str(x) for x in (shard.get("files") or []) if str(x).strip()]
+    p_res = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            PLAN_CLI,
+            "--workspace",
+            REPO_ROOT,
+            "qa",
+            "prompt",
+            "--goal",
+            QA_GOAL{acc_args_src},
+            "--round",
+            str(r_num),
+            "--max-rounds",
+            str(MAX_ROUNDS),
+            "--sharded",
+            "--shard-id",
+            sid,
+            "--shard-domain",
+            sdom,
+            "--verify-receipt",
+            receipt_file_path,
+            "--json",
+            "--files",
+            *sfiles,
+        ],
+        shell=False,
+        env=_plan_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if p_res.returncode != 0:
+        raise RuntimeError(f"qa prompt failed ({{p_res.returncode}}): {{p_res.stderr or p_res.stdout}}")
+    d_prompt = json.loads(p_res.stdout).get("prompt") or ""
+    destroyer_prompt = (
+        f"[L3] QA Destroyer Round {{r_num}}/{{MAX_ROUNDS}} ({{sid}} | {{sdom}}).\\n{{d_prompt}}\\n"
+        "Return structured JSON via finish: {{verdict ('PASS'|'FAIL'), crit (int), high (int), med (int), findings (str), scope_files (list[str])}}."
+    )
+    res = await agent(
+        destroyer_prompt,
+        schema=DESTROYER_SCHEMA,
+        role=f"QA Destroyer R{{r_num}} {{sid}} [L3]",
+        type_name="self",
+        workspace="inherit",
+        model="inherit",
+    )
+    return sid, (res if isinstance(res, dict) else {{"verdict": "FAIL", "crit": 0, "high": 1, "med": 0, "findings": str(res), "scope_files": sfiles}})
+
+
+async def _run_verify_with_repair(phase_label, cmds, runner_role, fixer_role, max_repairs):
+    cmd_lines = "\\n".join(f"  {{i}}. {{c}}" for i, c in enumerate(cmds, 1))
+    last_res = {{"ok": False, "failed_cmd": "", "error_summary": "not run", "touched_files": []}}
+    for attempt in range(max_repairs + 1):
+        runner_prompt = (
+            f"{{phase_label}} — SINGLE VERIFY OWNER (`1-verify-owner`, attempt {{attempt + 1}}/{{max_repairs + 1}}).\\n"
+            f"Run these commands SEQUENTIALLY in `{{REPO_ROOT}}` (stop on first non-zero exit):\\n{{cmd_lines}}\\n"
+            "FORBIDDEN: parallel heavy commands, weakening/skipping tests or thresholds, git commit/push.\\n"
+            "Return JSON via finish: {{ok, failed_cmd, error_summary, touched_files}}."
+        )
+        res = await agent(
+            runner_prompt,
+            schema=VERIFY_SCHEMA,
+            role=runner_role if attempt == 0 else f"{{runner_role}} Retry {{attempt}}",
+            type_name="self",
+            workspace="inherit",
+            model="flash",
+        )
+        if isinstance(res, dict) and res.get("ok") is True:
+            return True, res
+        last_res = res if isinstance(res, dict) else {{"ok": False, "failed_cmd": "", "error_summary": str(res), "touched_files": []}}
+        if attempt >= max_repairs:
+            return False, last_res
+        failed_cmd = str(last_res.get("failed_cmd") or "")
+        err_summary = str(last_res.get("error_summary") or "Verification command failed.")
+        fixer_prompt = (
+            f"[MANUAL_SLICE] {{phase_label}} — VERIFY FIXER (repair {{attempt + 1}}/{{max_repairs}}; Model=flash).\\n"
+            f"Failed command: `{{failed_cmd}}`\\n"
+            f"Failure output:\\n{{err_summary}}\\n"
+            "Fix root cause cleanly in minimal scoped files.\\n"
+            "FORBIDDEN: weakening, skipping, deleting, or relaxing any test assertion, regression contract, or QA threshold.\\n"
+            "Return JSON via finish: {{ok, fixed_ids, files_modified, summary}}."
+        )
+        await agent(
+            fixer_prompt,
+            schema=FIXER_SCHEMA,
+            role=f"{{fixer_role}} #{{attempt + 1}}",
+            type_name="self",
+            workspace="inherit",
+            model="flash",
+        )
+    return False, last_res
+
+
+def _build_phase1_receipt_payload():
+    payload = {{"ok": True, "status": "PASS", "source": "phase1_1_verify_owner", "cmds": list(VERIFY_CMDS)}}
+    if VERIFY_RECEIPT:
+        raw_txt = VERIFY_RECEIPT
+        cand = pathlib.Path(raw_txt) if pathlib.Path(raw_txt).is_absolute() else (pathlib.Path(REPO_ROOT) / raw_txt)
+        if cand.is_file():
+            raw_txt = cand.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw_txt.lstrip().startswith("{{"):
+            try:
+                parsed = json.loads(raw_txt)
+                if isinstance(parsed, dict):
+                    ext_cmds = parsed.get("cmds") or parsed.get("commands") or parsed.get("suites") or []
+                    payload["cmds"] = list(dict.fromkeys([*payload["cmds"], *(str(c) for c in ext_cmds)]))
+                    if parsed.get("summary"):
+                        payload["summary"] = str(parsed.get("summary"))
+                    return payload
+            except Exception:
+                pass
+        payload["summary"] = raw_txt[:200]
+    return payload
+
+
+async def main():
+    phase("Phase 1: Pre-QA Verify")
+    p1_ok, p1_res = await _run_verify_with_repair("Phase 1 Pre-QA Verify", VERIFY_CMDS, "Verify Runner", "Verify Fixer", 2)
+    if not p1_ok:
+        log(f"QA_PHASE1_ABORT|err={{str((p1_res or {{}}).get('error_summary') or '')[:160]}}")
+        return "QA_LOOP_DONE|converged=False|rounds=0|crit=0|high=0|final_ok=False"
+
+    converged = False
+    rounds_run = 0
+    last_crit = 0
+    last_high = 0
+    delta_files = []
+
+    with tempfile.TemporaryDirectory(prefix="dfp_qa_loop_") as tmp_dir:
+        receipt_file = pathlib.Path(tmp_dir) / "qa_verify_receipt.json"
+        receipt_file.write_text(json.dumps(_build_phase1_receipt_payload(), ensure_ascii=False), encoding="utf-8")
+        receipt_path_str = str(receipt_file)
+        callers_file = pathlib.Path(tmp_dir) / "qa_callers_map.json"
+        callers_file.write_text(json.dumps(CALLERS_MAP, ensure_ascii=False), encoding="utf-8")
+
+        for r in range(1, MAX_ROUNDS + 1):
+            rounds_run = r
+            phase(f"Phase 2: Sharded QA Round {{r}}/{{MAX_ROUNDS}}")
+            all_scope = list(dict.fromkeys([*SCOPE_FILES, *delta_files]))
+            s_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    PLAN_CLI,
+                    "--workspace",
+                    REPO_ROOT,
+                    "qa",
+                    "shards",
+                    "--round",
+                    str(r),
+                    "--max-shards",
+                    str(MAX_SHARDS),
+                    "--callers-json",
+                    f"@{{callers_file}}",
+                    "--delta-files",
+                    *delta_files,
+                    "--json",
+                    "--files",
+                    *all_scope,
+                ],
+                shell=False,
+                env=_plan_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if s_res.returncode != 0:
+                raise RuntimeError(f"qa shards failed ({{s_res.returncode}}): {{s_res.stderr or s_res.stdout}}")
+            active_shards = json.loads(s_res.stdout).get("shards") or [
+                {{"shard_id": "QA_SHARD_1", "domain": "all", "files": list(delta_files or SCOPE_FILES)}}
+            ]
+            shard_outputs = await run_sharded_parallel(
+                active_shards,
+                lambda sh: run_shard_destroyer(sh, r, receipt_path_str),
+            )
+            crit = sum(int(sr.get("crit") or 0) for _, sr in shard_outputs)
+            high = sum(int(sr.get("high") or 0) for _, sr in shard_outputs)
+            med = sum(int(sr.get("med") or 0) for _, sr in shard_outputs)
+            any_fail = any(str(sr.get("verdict") or "FAIL").strip().upper() != "PASS" for _, sr in shard_outputs)
+            verdict = "PASS" if (not any_fail and crit == 0 and high == 0) else "FAIL"
+            last_crit, last_high = crit, high
+            log(f"QA_ROUND|r={{r}}/{{MAX_ROUNDS}}|shards={{len(active_shards)}}|verdict={{verdict}}|crit={{crit}}|high={{high}}|med={{med}}")
+            if verdict == "PASS" and crit == 0 and high == 0:
+                converged = True
+                break
+
+            finding_chunks = []
+            merged_scope = []
+            for sid, sr in shard_outputs:
+                s_ver = str(sr.get("verdict") or "FAIL").strip().upper()
+                s_crit = int(sr.get("crit") or 0)
+                s_high = int(sr.get("high") or 0)
+                if s_ver != "PASS" or s_crit > 0 or s_high > 0:
+                    ft = str(sr.get("findings") or "").strip() or f"VERDICT={{s_ver}} CRIT={{s_crit}} HIGH={{s_high}}"
+                    finding_chunks.append(f"[{{sid}}] {{ft}}")
+                    for sf in (sr.get("scope_files") or []):
+                        if str(sf).strip() and str(sf).strip() not in merged_scope:
+                            merged_scope.append(str(sf).strip())
+            findings_txt = "\\n".join(finding_chunks) or f"VERDICT={{verdict}} CRIT={{crit}} HIGH={{high}} MED={{med}}"
+            findings_file = pathlib.Path(tmp_dir) / f"qa_findings_r{{r}}.txt"
+            findings_file.write_text(findings_txt + "\\n", encoding="utf-8")
+            raw_scope = merged_scope or SCOPE_FILES or []
+            scope_csv = ",".join(str(x).strip() for x in raw_scope if str(x).strip())
+            fp_res = subprocess.run(
+                [sys.executable, "-B", PLAN_CLI, "--workspace", REPO_ROOT, "qa", "fix-prompt", "--findings", f"@{{findings_file}}", "--scope", scope_csv, "--round", str(r), "--json"],
+                shell=False,
+                env=_plan_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if fp_res.returncode != 0:
+                raise RuntimeError(f"qa fix-prompt failed ({{fp_res.returncode}}): {{fp_res.stderr or fp_res.stdout}}")
+            f_prompt = json.loads(fp_res.stdout).get("prompt") or findings_txt
+            fixer_prompt = (
+                f"{{f_prompt}}\\n"
+                "FORBIDDEN: weakening, skipping, deleting, or relaxing any test assertion, regression contract, or QA threshold.\\n"
+                "Return JSON via finish: {{ok, fixed_ids, files_modified, summary}}."
+            )
+            fx_res = await agent(
+                fixer_prompt,
+                schema=FIXER_SCHEMA,
+                role=f"QA Fixer R{{r}}",
+                type_name="self",
+                workspace="inherit",
+                model="flash",
+            )
+            rv_ok, rv_res = await _run_verify_with_repair(
+                f"Phase 2 Round {{r}} Re-Verify",
+                VERIFY_CMDS,
+                f"Verify Runner R{{r}}",
+                f"Verify Fixer R{{r}}",
+                1,
+            )
+            if not rv_ok:
+                log(f"QA_ROUND|r={{r}}|reverify=FAILED")
+            next_delta = []
+            for df in [
+                *((fx_res or {{}}).get("files_modified") or []),
+                *((rv_res or {{}}).get("touched_files") or []),
+            ]:
+                s_df = str(df).strip()
+                if s_df and s_df not in next_delta:
+                    next_delta.append(s_df)
+            delta_files = next_delta or list(raw_scope)
 
     phase("Phase 3: Final Verify Gate")
     final_ok, _ = await _run_verify_with_repair("Phase 3 Final Verify Gate", FINAL_CMDS, "Final Verify Gate", "Final Verify Fixer", 1)
@@ -918,13 +1660,28 @@ def main(argv: list[str] | None = None) -> int:
     p_gt.add_argument("--no-contracts", action="store_true", help="Skip offline contracts evaluation.")
     p_gt.add_argument("--json", action="store_true")
 
+    p_sh = sub.add_parser("shards", help="Group changed files + callers into disjoint domain QA shards.")
+    p_sh.add_argument("--files", nargs="*", default=[])
+    p_sh.add_argument("--delta-files", nargs="*", default=[])
+    p_sh.add_argument("--callers-json", default="", help="JSON object or @path mapping file -> [caller_files].")
+    p_sh.add_argument("--max-shards", type=int, default=6)
+    p_sh.add_argument("--round", type=int, default=1)
+    p_sh.add_argument("--json", action="store_true")
+
     p_pr = sub.add_parser("prompt", help="Generate isolated Cold-Context Adversarial QA Destroyer subagent prompt.")
     p_pr.add_argument("--goal", required=True)
     p_pr.add_argument("--files", nargs="*", default=[])
+    p_pr.add_argument("--delta-files", nargs="*", default=[])
     p_pr.add_argument("--acceptance", action="append", default=[])
     p_pr.add_argument("--contracts", default="")
     p_pr.add_argument("--round", type=int, default=1)
     p_pr.add_argument("--max-rounds", type=int, default=3)
+    p_pr.add_argument("--sharded", action="store_true")
+    p_pr.add_argument("--shard-id", default="")
+    p_pr.add_argument("--shard-domain", default="")
+    p_pr.add_argument("--callers-json", default="")
+    p_pr.add_argument("--max-shards", type=int, default=6)
+    p_pr.add_argument("--verify-receipt", default="", help="Optional verify receipt path, @path, JSON, or string.")
     p_pr.add_argument("--json", action="store_true")
 
     p_fp = sub.add_parser("fix-prompt", help="Generate bounded [MANUAL_SLICE] flash Fixer subagent prompt for QA findings.")
@@ -942,6 +1699,10 @@ def main(argv: list[str] | None = None) -> int:
     p_el.add_argument("--files", nargs="*", default=[])
     p_el.add_argument("--acceptance", action="append", default=[])
     p_el.add_argument("--artifact-dir", default="")
+    p_el.add_argument("--sharded", action="store_true")
+    p_el.add_argument("--callers-json", default="")
+    p_el.add_argument("--max-shards", type=int, default=6)
+    p_el.add_argument("--verify-receipt", default="", help="Optional verify receipt path, @path, JSON, or string.")
     p_el.add_argument("--json", action="store_true")
 
     p_add = sub.add_parser("add-contract", help="Append a new frozen 1-bug=1-test regression contract.")
@@ -1038,6 +1799,41 @@ def main(argv: list[str] | None = None) -> int:
             print(verdict["summaryLine"])
         return 0 if verdict["ok"] else 2
 
+    if args.qa_cmd == "shards":
+        files_in = _expand_file_args(args.files)
+        delta_in = _expand_file_args(args.delta_files)
+        try:
+            cmap = _load_callers_map(args.callers_json, ws_root=ws_root)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            print(f"QA_SHARDS|ERROR={exc}", file=sys.stderr)
+            return 2
+        shards = build_qa_shards(
+            files_in,
+            callers_map=cmap,
+            max_shards=args.max_shards,
+            delta_files=delta_in,
+            round_num=args.round,
+        )
+        out_sh = {
+            "ok": True,
+            "round": max(1, int(args.round)),
+            "incremental": max(1, int(args.round)) >= 2 and bool(delta_in),
+            "maxShards": max(1, int(args.max_shards)),
+            "count": len(shards),
+            "disjoint": True,
+            "shards": shards,
+        }
+        if args.json:
+            print(json.dumps(out_sh, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"QA_SHARDS|round={out_sh['round']}|incremental={out_sh['incremental']}|"
+                f"count={out_sh['count']}|max={out_sh['maxShards']}"
+            )
+            for sh in shards:
+                print(f"  {sh['shard_id']} [{sh['domain']}]: {', '.join(sh['files'])}")
+        return 0
+
     if args.qa_cmd == "prompt":
         cpath = resolve_contracts_path(ws_root, profile, args.contracts)
         c_count = 0
@@ -1045,15 +1841,32 @@ def main(argv: list[str] | None = None) -> int:
             data, errs = load_contracts_registry(cpath)
             if data and not errs:
                 c_count = len(data.get("contracts") or [])
-        built = build_cold_context_qa_prompt(
-            args.goal,
-            changed_files=args.files,
-            acceptance_criteria=args.acceptance,
-            profile=profile,
-            contracts_count=c_count,
-            round_num=args.round,
-            max_rounds=args.max_rounds,
-        )
+        try:
+            cmap = _load_callers_map(args.callers_json, ws_root=ws_root)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            print(f"QA_PROMPT|ERROR={exc}", file=sys.stderr)
+            return 2
+        try:
+            built = build_cold_context_qa_prompt(
+                args.goal,
+                changed_files=_expand_file_args(args.files),
+                acceptance_criteria=args.acceptance,
+                profile=profile,
+                contracts_count=c_count,
+                round_num=args.round,
+                max_rounds=args.max_rounds,
+                sharded=bool(args.sharded),
+                shard_id=args.shard_id,
+                shard_domain=args.shard_domain,
+                callers_map=cmap,
+                delta_files=_expand_file_args(args.delta_files),
+                max_shards=args.max_shards,
+                verify_receipt=args.verify_receipt or None,
+                ws_root=ws_root,
+            )
+        except FileNotFoundError as exc:
+            print(f"QA_PROMPT|ERROR={exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(built, indent=2, ensure_ascii=False))
         else:
@@ -1080,6 +1893,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.qa_cmd == "emit-loop":
+        try:
+            cmap = _load_callers_map(args.callers_json, ws_root=ws_root)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            print(f"QA_EMIT_LOOP|ERROR={exc}", file=sys.stderr)
+            return 2
         out_p = emit_converging_qa_workflow(
             ws_root,
             args.out,
@@ -1087,9 +1905,13 @@ def main(argv: list[str] | None = None) -> int:
             args.final_cmd,
             max_rounds=args.max_rounds,
             goal=args.goal,
-            scope_files=args.files,
+            scope_files=_expand_file_args(args.files),
             acceptance_criteria=args.acceptance,
             artifact_dir=args.artifact_dir or None,
+            sharded=bool(args.sharded),
+            verify_receipt=args.verify_receipt or None,
+            callers_map=cmap,
+            max_shards=args.max_shards,
         )
         def_v, def_f = _default_qa_loop_cmds(ws_root, profile)
         v_cmds = [str(c).strip() for c in (args.verify_cmd or []) if str(c).strip()] or def_v
@@ -1098,6 +1920,9 @@ def main(argv: list[str] | None = None) -> int:
             "ok": True,
             "outPath": str(out_p),
             "maxRounds": max(1, int(args.max_rounds)),
+            "sharded": bool(args.sharded),
+            "maxShards": max(1, int(args.max_shards)),
+            "verifyReceipt": str(args.verify_receipt or ""),
             "verifyCmds": v_cmds,
             "finalCmds": f_cmds,
         }
@@ -1106,7 +1931,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(
                 f"QA_EMIT_LOOP|out={out_p}|max_rounds={res_out['maxRounds']}|"
-                f"verify_cmds={len(v_cmds)}|final_cmds={len(f_cmds)}"
+                f"sharded={res_out['sharded']}|verify_cmds={len(v_cmds)}|final_cmds={len(f_cmds)}"
             )
         return 0
 

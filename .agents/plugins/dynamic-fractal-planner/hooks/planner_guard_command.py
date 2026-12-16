@@ -1061,6 +1061,10 @@ def _segment_invokes_planner_tool(seg: str) -> bool:
 
 
 def maybe_rewrite_command(cmd: str, repo: Path, payload: dict[str, Any]) -> str | None:
+    import workspace_jail  # noqa: E402
+
+    if workspace_jail.is_jail_active(repo):
+        return None
     from planner_state import prompt_hash, resolve_artifact_dir  # noqa: E402
 
     updated = _inject_plugin_tests_fast(_inject_pytest_quiet(_inject_dotnet_minimal(cmd)))
@@ -1099,15 +1103,30 @@ def main() -> None:
         tool = payload.get("toolCall") or {}
         args = tool.get("args") or {}
         cmd = (args.get("CommandLine") or "").strip()
+
+        _ensure_paths()
+        from planner_state import get_paths, load_json, load_project_profile, resolve_workspace_status  # noqa: E402
+
+        repo, missing_ws, _ = resolve_workspace_status(payload)
+        if missing_ws:
+            deny("DENY|JAIL:missing_workspace_root", payload=payload, repo=repo)
+            return
         if not cmd:
             allow()
             return
-
-        _ensure_paths()
-        from planner_state import get_paths, load_json, load_project_profile, resolve_repo_root  # noqa: E402
-
-        repo = resolve_repo_root(payload)
         profile = load_project_profile(repo)
+        import workspace_jail  # noqa: E402
+
+        ok_priv, priv_reason = workspace_jail.check_global_privacy_command(cmd, repo)
+        if not ok_priv:
+            deny(priv_reason, payload=payload, repo=repo)
+            return
+
+        ok_jail, jail_reason = workspace_jail.check_jailed_command(cmd, repo)
+        if not ok_jail:
+            deny(jail_reason, payload=payload, repo=repo)
+            return
+
         segments = split_shell_segments(cmd)
 
         cat_msg = check_raw_cat_log(cmd, repo, profile)
@@ -1204,4 +1223,7 @@ if __name__ == "__main__":
             record_hook_exception("planner_guard_command.py", exc)
         except Exception:
             pass
-        print('{"decision": "allow"}')
+        if os.environ.get("PLANNER_WORKSPACE_JAIL", "").strip().lower() in ("1", "true", "yes", "strict"):
+            print('{"decision": "deny", "reason": "DENY|JAIL:hook_exception"}')
+        else:
+            print('{"decision": "allow"}')

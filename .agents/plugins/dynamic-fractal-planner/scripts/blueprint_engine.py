@@ -48,6 +48,8 @@ def _load_blueprint_domain_profiles() -> dict[str, dict[str, Any]]:
             "lens": str(spec.get("lens") or ""),
             "zwicky_axes": [tuple(ax) for ax in (spec.get("zwicky_axes") or [])],
             "probe_hint": str(spec.get("probe_hint") or ""),
+            "forensic_cues": tuple(spec.get("forensic_cues") or ()),
+            "oss_ref_cues": str(spec.get("oss_ref_cues") or ""),
         }
     return out
 
@@ -113,6 +115,20 @@ _CODE_SIG_IN_H2_RE = re.compile(
 )
 
 VALID_FORMATS = ("mini", "compact", "full")
+
+APPROVED_OSS_LICENSES: tuple[str, ...] = (
+    "MIT",
+    "Apache-2.0",
+    "BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "GPLv3-cleanroom",
+)
+_APPROVED_OSS_LICENSES_LOWER: frozenset[str] = frozenset(x.lower() for x in APPROVED_OSS_LICENSES)
+_ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^>]+>$")
+_OSS_EMPTY_TOKENS = frozenset({"", "tbd", "todo", "n/a", "na", "none", "unknown", "-"})
 
 
 def _split_pipe_fields(line: str) -> list[str]:
@@ -476,9 +492,10 @@ SLICE|W1|<FILL:owned scope>|<FILL:inputs->outputs>|<FILL:fitness_probe>
 > STYLE|symbolic-EN
 
 ## 0. Meta & Value
-BP_META|id={bp_id}|format=compact|domain_vec={dom_vec_str}|door={cls['door_type']}|tier={tier_str}|status=SEED-v1|h1_wave=W1
+BP_META|id={bp_id}|format=compact|bp_schema=2|domain_vec={dom_vec_str}|door={cls['door_type']}|tier={tier_str}|status=SEED-v1|h1_wave=W1
 VALUE|<FILL:1L target outcome + measurable delta>
 WARDLEY|<FILL:build custom vs reuse OSS/commodity>
+OSS_REFS|<FILL:project>|<FILL:license>|<FILL:url_or_ref>|<FILL:pattern_adopted>
 NON_GOAL|<FILL:out-of-scope #1>
 NON_GOAL|<FILL:out-of-scope #2>
 
@@ -509,7 +526,7 @@ STUB|W2|<FILL:1L outcome & gate ONLY (!deep files/signatures)>
 > STYLE|symbolic-EN
 
 ## 0. Meta & Lineage
-BP_META|id={bp_id}|format=full|domain_vec={dom_vec_str}|door={cls['door_type']}|tier={tier_str}|status=SEED-v1|h1_wave=W0
+BP_META|id={bp_id}|format=full|bp_schema=2|domain_vec={dom_vec_str}|door={cls['door_type']}|tier={tier_str}|status=SEED-v1|h1_wave=W0
 
 ## 1. Value & Non-Goals
 VALUE|<FILL:1L target outcome + measurable user/system delta>
@@ -519,6 +536,7 @@ NON_GOAL|<FILL:explicit out-of-scope boundary #2>
 
 ## 2. Live SOTA & Blind Morphogenesis
 SOTA_SOURCES|<FILL:papers/OSS/standards audited + why naive defaults fail>
+OSS_REFS|<FILL:project>|<FILL:license>|<FILL:url_or_ref>|<FILL:pattern_adopted>
 TRIZ_CONTRADICTION|<FILL:improving param vs worsening param -> inventive principle>
 CANDIDATE|A|{ax1['pole_a']}|<FILL:architecture, plane split & resource trade-off>
 REJECTED_BECAUSE|A|<FILL:quantified flaw or domain invariant failure>
@@ -589,6 +607,13 @@ def _has_real_content(val: str) -> bool:
     return bool(s) and not _PLACEHOLDER_RE.search(s)
 
 
+def _is_real_oss_field(val: str) -> bool:
+    s = (val or "").strip()
+    if not _has_real_content(s) or _ANGLE_PLACEHOLDER_RE.match(s):
+        return False
+    return s.lower() not in _OSS_EMPTY_TOKENS
+
+
 def lint_blueprint(
     path: Path,
     *,
@@ -643,6 +668,12 @@ def lint_blueprint(
     if bp_format not in VALID_FORMATS:
         bp_format = "full"
 
+    bp_schema_raw = meta_fields.get("bp_schema", "").strip()
+    try:
+        bp_schema = int(bp_schema_raw) if bp_schema_raw else 1
+    except ValueError:
+        bp_schema = 1
+
     if bp_format == "mini":
         max_lines = int(cfg.get("mini_max_lines") or 35)
         max_kb = float(cfg.get("mini_max_kb") or 4)
@@ -678,6 +709,49 @@ def lint_blueprint(
             _add_issue("META", "Need `VALUE|`, `WARDLEY|`, and >=2 `NON_GOAL|` lines.")
         else:
             _add_issue("META", "Missing `VALUE|`, `WARDLEY|`, or >=2 `NON_GOAL|` lines.", blocker=True)
+
+    # 1b. bp_schema >= 2 OSS_REFS| + license gate (compact/full only; legacy bp_schema < 2 exempt)
+    oss_lines = [ln for ln in nonempty if ln.startswith("OSS_REFS|")]
+    valid_oss_refs = 0
+    oss_gate_ok = True
+    if bp_schema >= 2 and bp_format in ("compact", "full"):
+        bad_licenses: list[str] = []
+        malformed_oss: list[str] = []
+        for oln in oss_lines:
+            oparts = _split_pipe_fields(oln)
+            if len(oparts) < 5 or not all(_is_real_oss_field(x) for x in oparts[1:5]):
+                malformed_oss.append(oln[:60])
+                continue
+            lic = oparts[2].strip()
+            if lic.lower() not in _APPROVED_OSS_LICENSES_LOWER:
+                bad_licenses.append(lic)
+                continue
+            valid_oss_refs += 1
+        if bad_licenses:
+            oss_gate_ok = False
+            _add_issue(
+                "META",
+                f"Unapproved `OSS_REFS|` license `{bad_licenses[0]}` for `bp_schema={bp_schema}` "
+                f"(allowed: {'|'.join(APPROVED_OSS_LICENSES)}; raw GPL/AGPL rejected).",
+                blocker=True,
+            )
+        if valid_oss_refs < 1:
+            oss_gate_ok = False
+            if malformed_oss and not bad_licenses:
+                _add_issue(
+                    "META",
+                    f"`bp_schema={bp_schema}` ({bp_format}) `OSS_REFS|` requires 5 real fields: "
+                    "`OSS_REFS|<project>|<license>|<url_or_ref>|<pattern_adopted>`.",
+                    blocker=True,
+                )
+            elif not bad_licenses:
+                _add_issue(
+                    "META",
+                    f"`bp_schema={bp_schema}` ({bp_format}) requires >=1 `OSS_REFS|<project>|<license>|<url_or_ref>|<pattern_adopted>` line.",
+                    blocker=True,
+                )
+        if not oss_gate_ok:
+            s_meta = max(0, s_meta - 5)
 
     # 2. ORI (15): format-tiered candidates + substantive REJECTED_BECAUSE + WINNER
     candidates = [ln for ln in nonempty if ln.startswith(("CANDIDATE|", "ALT_REJECTED|")) and _has_real_content(ln)]
@@ -865,13 +939,14 @@ def lint_blueprint(
         "CTB": s_ctb,
     }
     total_score = sum(subscores.values())
-    score_passed = (total_score >= min_score) and (len(placeholders) == 0)
+    score_passed = (total_score >= min_score) and (len(placeholders) == 0) and oss_gate_ok
     passed = (score_passed and len(blockers) == 0) if strict else score_passed
 
     return {
         "path": str(p),
         "id": meta_fields.get("id") or p.stem,
         "format": bp_format,
+        "bp_schema": bp_schema,
         "status": meta_fields.get("status") or "UNKNOWN",
         "door": door_val,
         "tier": tier_val,
@@ -885,6 +960,7 @@ def lint_blueprint(
         "warnings": warnings,
         "metrics": {
             "format": bp_format,
+            "bp_schema": bp_schema,
             "lines": len(lines),
             "kb": round(size_kb, 2),
             "est_tokens": est_tokens,
@@ -895,6 +971,7 @@ def lint_blueprint(
             "rejects": len(rejects),
             "kills_valid": valid_kills,
             "spikes_valid": valid_spikes,
+            "oss_refs_valid": valid_oss_refs,
             "placeholders": len(placeholders),
             "weasel_hits": len(weasel_hits),
         },
@@ -1031,6 +1108,117 @@ def check_blueprint_files(
                 warns.append(msg)
 
 
+def build_forensic_checkup(
+    scope: str = "",
+    domains: list[str] | None = None,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a read-only 4-axis Forensic Architecture Checkup template + domain OSS cues."""
+    valid_domains = [d.strip().lower() for d in (domains or []) if d.strip().lower() in DOMAIN_PROFILES]
+    if not valid_domains and scope.strip():
+        valid_domains = list(classify_blueprint_request(scope, profile=profile).get("active_domains") or [])
+    if not valid_domains:
+        valid_domains = ["software"]
+
+    axes: list[dict[str, Any]] = [
+        {
+            "id": "AXIS-1",
+            "name": "UI/State",
+            "checks": [
+                "Measure aggregate partial/God-Class LOC + field/dependency fan-out (>2000L / >30 fields).",
+                "Audit UI/View vs Controller/Store coupling, lifecycle ownership & side-effect boundaries.",
+            ],
+        },
+        {
+            "id": "AXIS-2",
+            "name": "Runtime/HW/Concurrency",
+            "checks": [
+                "Verify plane split (Offline prep vs hard-RT 0-alloc/0-lock hot-path vs Async control).",
+                "Audit AudioFocus/becoming-noisy/device routing, service lifecycle, locks/races & OOM/WCET.",
+            ],
+        },
+        {
+            "id": "AXIS-3",
+            "name": "Data/Portability",
+            "checks": [
+                "Check DB/settings schema lineage, migrations, nullability & cross-process IPC contracts.",
+                "Map portable core logic vs platform-specific adapters for off-device unit testability.",
+            ],
+        },
+        {
+            "id": "AXIS-4",
+            "name": "Real OSS Audit",
+            "checks": [
+                "Benchmark >=2 production OSS repos (`OSS_REFS|<project>|<license>|<url_or_ref>|<pattern_adopted>`).",
+                f"Gate licenses strictly to `{'|'.join(APPROVED_OSS_LICENSES)}` (reject raw GPL/AGPL).",
+            ],
+        },
+    ]
+
+    domain_cues: dict[str, dict[str, Any]] = {}
+    for dom in valid_domains[:3]:
+        spec = DOMAIN_PROFILES.get(dom) or {}
+        cues = list(spec.get("forensic_cues") or ())
+        oss_cue = str(spec.get("oss_ref_cues") or "")
+        if cues or oss_cue:
+            domain_cues[dom] = {"forensic_cues": cues, "oss_ref_cues": oss_cue}
+
+    scope_lbl = scope.strip() or "workspace"
+    lines = [
+        f"# Forensic Architecture Checkup (`{scope_lbl}`)",
+        "",
+        f"CHECKUP_META|mode=read_only|domains={','.join(valid_domains[:3])}|approved_licenses={'|'.join(APPROVED_OSS_LICENSES)}",
+    ]
+    for ax in axes:
+        lines.append(f"## {ax['id']}: {ax['name']}")
+        for chk in ax["checks"]:
+            lines.append(f"- {chk}")
+        lines.append(f"FINDING|{ax['id']}|<severity:CRIT|HIGH|MED>|<path:line|symbol>|<evidence>|<target_fix>")
+    for dom, dc in domain_cues.items():
+        lines.append(f"## Domain Cues (`{dom}`)")
+        for cue in dc["forensic_cues"]:
+            lines.append(f"- {cue}")
+        if dc["oss_ref_cues"]:
+            lines.append(f"OSS_CUE|{dom}|{dc['oss_ref_cues']}")
+    lines.append("OSS_REFS|<project>|<license>|<url_or_ref>|<pattern_adopted>")
+
+    return {
+        "scope": scope_lbl,
+        "read_only": True,
+        "domains": valid_domains[:3],
+        "approved_licenses": list(APPROVED_OSS_LICENSES),
+        "axes": axes,
+        "domain_cues": domain_cues,
+        "markdown": "\n".join(lines) + "\n",
+    }
+
+
+def cmd_forensic_checkup(
+    args: argparse.Namespace,
+    ws: Path,
+    profile: dict[str, Any],
+) -> int:
+    """CLI handler for `forensic-checkup`: emit 4-axis read-only checkup template."""
+    res = build_forensic_checkup(
+        scope=getattr(args, "scope", "") or "",
+        domains=getattr(args, "domains", None),
+        profile=profile,
+    )
+    out_raw = (getattr(args, "out", "") or "").strip()
+    if out_raw:
+        out_p = Path(out_raw).expanduser()
+        if not out_p.is_absolute():
+            out_p = (ws / out_p).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(res["markdown"], encoding="utf-8")
+        res["out_path"] = str(out_p)
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res["markdown"], end="")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Universal SOTA Blueprint Engine (v2).")
     parser.add_argument("--workspace", default="", help="Workspace root override.")
@@ -1093,6 +1281,12 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--superseded-by", default="")
     p_tr.add_argument("--sync-hub", action="store_true")
     p_tr.add_argument("--json", action="store_true")
+
+    p_fc = sub.add_parser("forensic-checkup", help="Emit read-only 4-axis Forensic Architecture Checkup template (UI/State, Runtime/HW/Concurrency, Data/Portability, Real OSS Audit).")
+    p_fc.add_argument("--scope", default="", help="Target subsystem or repo scope.")
+    p_fc.add_argument("--domains", nargs="*", default=None, help="Optional domain keys (e.g. software dsp-hw).")
+    p_fc.add_argument("--out", default="", help="Optional markdown output path.")
+    p_fc.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     ws = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd()
@@ -1279,6 +1473,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"TRANSITION|{res['id']}|status={res['status']}|hub_synced={res['hub_synced']}")
         return 0
+
+    if args.cmd == "forensic-checkup":
+        return cmd_forensic_checkup(args, ws, profile)
 
     return 1
 

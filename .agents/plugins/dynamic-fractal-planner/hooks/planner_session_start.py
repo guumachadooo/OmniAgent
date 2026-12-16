@@ -55,8 +55,14 @@ def main() -> None:
                 sys.path.insert(0, p)
 
         import planner_state as _ps  # noqa: E402
+        import workspace_jail  # noqa: E402
 
-        repo = _ps.resolve_repo_root(payload)
+        repo, missing_ws, _ = _ps.resolve_workspace_status(payload)
+        if missing_ws:
+            msg = "WORKSPACE_MISSING|FAIL_CLOSED|all_tools_blocked=1|hint=open an existing workspace directory (verify exact path/case)"
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
+            return
+        jailed = workspace_jail.is_jail_active(repo)
 
         # C7: Run higher-version plugin sync BEFORE bootstrap/auto_upgrade_workspace, and re-exec or reload
         # modules when `.py` files change so `auto_upgrade_workspace()` NEVER runs on stale in-memory code.
@@ -65,7 +71,7 @@ def main() -> None:
         if reexec_notice:
             sync_notices.append(reexec_notice)
 
-        if _ps.is_real_project_root(repo):
+        if not jailed and _ps.is_real_project_root(repo):
             early_profile, _ = _ps.load_project_profile_with_warnings(repo)
             early_evo = early_profile.get("plugin_evolution") or {}
             if isinstance(early_evo, dict) and early_evo.get("enabled"):
@@ -157,14 +163,14 @@ def main() -> None:
         resolve_planner_mode_info = _ps.resolve_planner_mode_info
 
         auto_initialized: list[str] = []
-        if is_real_project_root(repo) and any(not (repo / rel).exists() for rel in BOOTSTRAP_REQUIRED_FILES):
+        if not jailed and is_real_project_root(repo) and any(not (repo / rel).exists() for rel in BOOTSTRAP_REQUIRED_FILES):
             auto_initialized, _ = bootstrap_workspace(repo)
 
         upgrade_info: dict[str, Any] = {}
-        if is_real_project_root(repo) and (repo / ".agents").is_dir():
+        if not jailed and is_real_project_root(repo) and (repo / ".agents").is_dir():
             upgrade_info = auto_upgrade_workspace(repo)
 
-        if is_real_project_root(repo):
+        if not jailed and is_real_project_root(repo):
             try:
                 import self_evolve  # noqa: E402
 
@@ -195,8 +201,9 @@ def main() -> None:
         dirty_lines = [l for l in st_lines[1:] if l.strip()] if head_ln else [l for l in st_lines if l.strip()]
 
         tree_state = "clean" if not dirty_lines else f"{len(dirty_lines)} dirty"
-        head_meta = f"[{proj_name}|mode={mode_tag}" + (f"|branch={branch}|tree={tree_state}]" if branch else f"|ws={repo}]")
-        lines = [head_meta]
+        ws_label = "." if jailed else str(repo)
+        head_meta = f"[{proj_name}|mode={mode_tag}" + (f"|branch={branch}|tree={tree_state}]" if branch else f"|ws={ws_label}]")
+        lines = ["WORKSPACE_JAIL|STRICT|root=.", head_meta] if jailed else [head_meta]
         try:
             import host_context  # noqa: E402
 
@@ -234,14 +241,25 @@ def main() -> None:
             raw_path = wp.get("path") or ""
             if not raw_path:
                 continue
-            target = Path(raw_path).expanduser() if raw_path.startswith(("/", "~")) else (repo / raw_path)
+            if jailed:
+                ok_w, resolved_w, _ = workspace_jail.resolve_jailed_path(raw_path, repo, mode="read")
+                if not ok_w:
+                    continue
+                target = Path(resolved_w)
+                try:
+                    disp_target = str(target.relative_to(repo.resolve()))
+                except Exception:
+                    disp_target = raw_path
+            else:
+                target = Path(raw_path).expanduser() if raw_path.startswith(("/", "~")) else (repo / raw_path)
+                disp_target = str(target)
             if target.exists():
                 label = wp.get("label") or "watch"
                 if wp.get("show_size_mb") and target.is_file():
                     mb = target.stat().st_size / (1024 * 1024)
-                    lines.append(f"WATCH|{label}: `{target}` ({mb:.1f} MB)")
+                    lines.append(f"WATCH|{label}: `{disp_target}` ({mb:.1f} MB)")
                 else:
-                    lines.append(f"WATCH|{label}: `{target}`")
+                    lines.append(f"WATCH|{label}: `{disp_target}`")
 
         handoff_file = repo / ".agents" / "docs" / "HANDOFF.md"
         if handoff_file.is_file():
@@ -386,16 +404,27 @@ def main() -> None:
         pending_doc_mig = upgrade_info.get("docs_needing_ai_conversion") or []
         if pending_doc_mig:
             plan_cli_mig = PLUGIN_ROOT / "scripts" / "plan_tool.py"
+            try:
+                plan_mig_ref = str(plan_cli_mig.resolve().relative_to(repo.resolve()))
+            except Exception:
+                plan_mig_ref = "plan_tool.py" if jailed else str(plan_cli_mig)
             cur_dv = int(upgrade_info.get("current_docs_format") or 0)
             tgt_dv = int(upgrade_info.get("target_docs_format") or 1)
             lines.append(
                 f"DOCS_AUTO_MIGRATE|v{cur_dv}->v{tgt_dv}|files={','.join(pending_doc_mig)}|"
-                f"ACT:losslessly rewrite listed docs to symbolic telegraphic EN -> `python3 {plan_cli_mig} docs-migrated`"
+                f"ACT:losslessly rewrite listed docs to symbolic telegraphic EN -> `python3 {plan_mig_ref} docs-migrated`"
             )
         for w in profile_warnings:
             lines.append(f"Schema warning: {w}")
 
-        doc_mcps = detect_doc_mcps(profile)
+        if jailed:
+            dl_cfg = profile.get("doc_lookup") if isinstance(profile.get("doc_lookup"), dict) else {}
+            if dl_cfg.get("enabled") is False:
+                doc_mcps = {"gdk": False, "context7": False}
+            else:
+                doc_mcps = {"gdk": dl_cfg.get("gdk") is True, "context7": dl_cfg.get("context7") is True}
+        else:
+            doc_mcps = detect_doc_mcps(profile)
         doc_mcp_parts: list[str] = []
         if doc_mcps.get("gdk"):
             doc_mcp_parts.append("google-developer-knowledge(search_documents/answer_query)")
@@ -410,8 +439,15 @@ def main() -> None:
             plan_ref = str(plan_cli.resolve().relative_to(repo.resolve()))
             verify_ref = str(verify_cli.resolve().relative_to(repo.resolve()))
         except Exception:
-            plan_ref = str(plan_cli)
-            verify_ref = str(verify_cli)
+            plan_ref = "plan_tool.py" if jailed else str(plan_cli)
+            verify_ref = "verify_universal.py" if jailed else str(verify_cli)
+
+        task_ref = str(task_md)
+        if jailed:
+            try:
+                task_ref = str(task_md.resolve().relative_to(repo.resolve()))
+            except Exception:
+                task_ref = ".agents/.jail_runtime/TASK_PLAN.md"
 
         try:
             in_plugin_repo = repo.resolve() == PLUGIN_ROOT.resolve()
@@ -436,7 +472,7 @@ def main() -> None:
             pass
 
         if not has_agents_md:
-            lines.append(f"TOOLS|plan=`python3 {plan_ref}`|verify=`python3 {verify_ref}`|board=`{task_md}`")
+            lines.append(f"TOOLS|plan=`python3 {plan_ref}`|verify=`python3 {verify_ref}`|board=`{task_ref}`")
 
         from schema_migrations import resolve_token_budget_config  # noqa: E402
 

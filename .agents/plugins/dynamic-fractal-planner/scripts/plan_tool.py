@@ -1058,7 +1058,7 @@ def cmd_wave(args: argparse.Namespace, ws_root: Path) -> int:
 
 
 def cmd_qa(args: argparse.Namespace, ws_root: Path) -> int:
-    """Delegate to Universal Adversarial QA Gate & Regression Contracts Engine (`qa_gate.py`)."""
+    """Delegate to Universal Adversarial QA Gate (`qa_gate.py`: status|verify-contracts|gate|shards|prompt|fix-prompt|emit-loop|add-contract)."""
     import qa_gate  # noqa: E402
 
     sub_argv = ["--workspace", str(ws_root), *(args.extra_args or [])]
@@ -1177,12 +1177,84 @@ def cmd_shims(args: argparse.Namespace, ws_root: Path) -> int:
     return aistudio_shell_shims.main(sub_argv)
 
 
+def cmd_jail(args: argparse.Namespace, ws_root: Path) -> int:
+    """Initialize, inspect, test, or verify `.agents/sandbox.json` workspace jail."""
+    import workspace_jail  # noqa: E402
+
+    action = args.jail_action
+    as_json = bool(getattr(args, "json", False))
+    if action == "init":
+        strict = not bool(getattr(args, "no_strict", False))
+        allow_ro = bool(getattr(args, "allow_plugin_ro", False))
+        sandbox_path = workspace_jail.init_jail_config(ws_root, strict=strict, allow_read_plugin_ro=allow_ro)
+        res = {"ok": True, "action": "init", "sandbox_path": str(sandbox_path), "strict": strict, "allow_read_plugin_ro": allow_ro}
+        print(json.dumps(res, indent=2) if as_json else f"WORKSPACE_JAIL|INIT|strict={strict}|allow_plugin_ro={allow_ro}|path=.agents/sandbox.json")
+        return 0
+    if action == "status":
+        cfg = workspace_jail.load_jail_config(ws_root)
+        active = bool(cfg.get("enabled"))
+        out = {"active": active, **cfg}
+        if as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(
+                f"WORKSPACE_JAIL|active={active}|strict={bool(cfg.get('strict'))}"
+                f"|env_locked={bool(cfg.get('env_locked'))}|allow_plugin_ro={bool(cfg.get('allow_read_plugin_ro'))}"
+            )
+        return 0
+    if action == "check":
+        raw_path = str(getattr(args, "path", "") or "").strip()
+        raw_cmd = str(getattr(args, "jail_cmd", "") or "").strip()
+        mode = str(getattr(args, "mode", "read") or "read").strip()
+        if not raw_path and not raw_cmd:
+            msg = "ERROR|Provide `--path` or `--cmd` for `jail check`."
+            print(json.dumps({"ok": False, "error": msg}) if as_json else msg, file=sys.stdout if as_json else sys.stderr)
+            return 2
+        results: dict[str, Any] = {"ok": True}
+        if raw_path:
+            ok_p, resolved_p, reason_p = workspace_jail.resolve_jailed_path(raw_path, ws_root, mode=mode)
+            results["path"] = {"ok": ok_p, "mode": mode, "resolved": resolved_p, "reason": reason_p}
+            if not ok_p:
+                results["ok"] = False
+        if raw_cmd:
+            ok_c, reason_c = workspace_jail.check_jailed_command(raw_cmd, ws_root)
+            results["cmd"] = {"ok": ok_c, "reason": reason_c}
+            if not ok_c:
+                results["ok"] = False
+        if as_json:
+            print(json.dumps(results, indent=2))
+        else:
+            parts: list[str] = []
+            if "path" in results:
+                p_r = results["path"]
+                parts.append(f"path={'ALLOW' if p_r['ok'] else p_r['reason']}")
+            if "cmd" in results:
+                c_r = results["cmd"]
+                parts.append(f"cmd={'ALLOW' if c_r['ok'] else c_r['reason']}")
+            print("WORKSPACE_JAIL|CHECK|" + "|".join(parts))
+        return 0 if results["ok"] else 1
+    if action == "verify":
+        res = workspace_jail.verify_jail_invariants(ws_root)
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            iss = ",".join(res["issues"]) if res["issues"] else "none"
+            print(f"WORKSPACE_JAIL|VERIFY|ok={res['ok']}|issues={iss}")
+        return 0 if res["ok"] else 1
+    return 2
+
+
 def cmd_map(args: argparse.Namespace, ws_root: Path) -> int:
     """Emit compact [SYMBOL_MAP] index for a large file (`planner_state.extract_symbol_map`)."""
     from planner_state import extract_symbol_map  # noqa: E402
+    import workspace_jail  # noqa: E402
 
     raw_path = str(args.file or "").strip()
-    p = Path(raw_path)
+    ok_j, resolved_j, reason_j = workspace_jail.resolve_jailed_path(raw_path, ws_root, mode="read")
+    if not ok_j:
+        print(f"ERROR|{reason_j}", file=sys.stderr)
+        return 2
+    p = Path(resolved_j if workspace_jail.is_jail_active(ws_root) else raw_path)
     full = p.resolve() if p.is_absolute() else (ws_root / raw_path).resolve()
     if not full.is_file():
         print(f"ERROR|File not found: {raw_path}", file=sys.stderr)
@@ -1206,9 +1278,14 @@ def cmd_read(args: argparse.Namespace, ws_root: Path) -> int:
     """Bounded symbol/slice reader (`<=250L`) enforcing archive & monolith read diet on hookless hosts."""
     import re
     from planner_state import extract_symbol_map  # noqa: E402
+    import workspace_jail  # noqa: E402
 
     raw_path = str(args.file or "").strip()
-    p = Path(raw_path)
+    ok_j, resolved_j, reason_j = workspace_jail.resolve_jailed_path(raw_path, ws_root, mode="read")
+    if not ok_j:
+        print(f"ERROR|{reason_j}", file=sys.stderr)
+        return 2
+    p = Path(resolved_j if workspace_jail.is_jail_active(ws_root) else raw_path)
     full = p.resolve() if p.is_absolute() else (ws_root / raw_path).resolve()
     if not full.is_file():
         print(f"ERROR|File not found: {raw_path}", file=sys.stderr)
@@ -1278,6 +1355,13 @@ def cmd_exec(args: argparse.Namespace, ws_root: Path) -> int:
     raw_cmd = " ".join(raw_parts).strip()
     if not raw_cmd:
         print("ERROR|Provide command to execute after `plan_tool.py exec`.", file=sys.stderr)
+        return 2
+
+    import workspace_jail  # noqa: E402
+
+    ok_j, reason_j = workspace_jail.check_jailed_command(raw_cmd, ws_root)
+    if not ok_j:
+        print(reason_j, file=sys.stderr)
         return 2
 
     # TERMINAL DIET check: block raw cat on >300L log files
@@ -1492,7 +1576,11 @@ def main() -> None:
 
     p_qa = sub.add_parser(
         "qa",
-        help="Universal Adversarial QA Gate & Frozen Regression Contracts (status|verify-contracts|gate|prompt|fix-prompt|emit-loop|add-contract).",
+        help=(
+            "Universal Adversarial QA Gate & Frozen Regression Contracts "
+            "(status|verify-contracts|gate|shards|prompt|fix-prompt|emit-loop|add-contract; "
+            "supports --sharded, --round, --callers-json, --files, --verify-receipt)."
+        ),
     )
     p_qa.add_argument("extra_args", nargs=argparse.REMAINDER)
 
@@ -1574,6 +1662,15 @@ def main() -> None:
     p_exec = sub.add_parser("exec", help="Execute command with TERMINAL DIET rewrites, Circuit Breaker tracking & guard alerts.")
     p_exec.add_argument("cmd_parts", nargs=argparse.REMAINDER)
 
+    p_jail = sub.add_parser("jail", help="Initialize, inspect, check, or verify `.agents/sandbox.json` workspace jail.")
+    p_jail.add_argument("jail_action", choices=["init", "status", "check", "verify"])
+    p_jail.add_argument("--no-strict", action="store_true")
+    p_jail.add_argument("--allow-plugin-ro", action="store_true")
+    p_jail.add_argument("--path", default="")
+    p_jail.add_argument("--cmd", dest="jail_cmd", default="")
+    p_jail.add_argument("--mode", choices=["read", "write"], default="read")
+    p_jail.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     ws_root = resolve_workspace_root(args.workspace)
     if args.cmd == "triage":
@@ -1631,6 +1728,8 @@ def main() -> None:
         raise SystemExit(cmd_read(args, ws_root))
     if args.cmd == "exec":
         raise SystemExit(cmd_exec(args, ws_root))
+    if args.cmd == "jail":
+        raise SystemExit(cmd_jail(args, ws_root))
 
     art_dir = resolve_artifact_dir(args.dir)
     if args.cmd == "init":

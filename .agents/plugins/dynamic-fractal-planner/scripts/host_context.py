@@ -102,6 +102,18 @@ def _safe_file_nonempty(path: Path) -> bool:
         return False
 
 
+def _is_jailed(repo: Path | None, env: Mapping[str, str] | None = None) -> bool:
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from workspace_jail import is_jail_active
+
+        return is_jail_active(repo, env=env)
+    except Exception:
+        return False
+
+
 def detect_host(
     repo: Path,
     env: Mapping[str, str] | None = None,
@@ -110,9 +122,31 @@ def detect_host(
 ) -> dict[str, Any]:
     """Detect current execution host & local native capabilities without spawning slow subprocesses."""
     e = env if env is not None else os.environ
-    probes = _default_probe_paths(probe_paths)
-
     repo_path = Path(repo)
+    if _is_jailed(repo_path, env=e):
+        return {
+            "host_id": "jailed",
+            "reason": "jail:strict",
+            "is_cloud": False,
+            "is_antigravity": False,
+            "is_termux_proot": False,
+            "execution_mode": "hookless-single-agent",
+            "capabilities": {
+                "has_git": _safe_exists(repo_path / ".git"),
+                "has_git_cli": False,
+                "has_gh_cli": False,
+                "has_gh_auth": False,
+                "has_local_dotnet": False,
+                "has_sdcard": False,
+                "has_local_omni_config": False,
+                "has_runtime_env_bridge": False,
+                "is_termux_proot": False,
+                "has_native_hooks": False,
+                "has_subagents": False,
+                "execution_mode": "hookless-single-agent",
+            },
+        }
+    probes = _default_probe_paths(probe_paths)
     try:
         repo_resolved = repo_path.resolve()
     except OSError:
@@ -358,15 +392,26 @@ def detect_baton_state(
 
     switched = bool(last_host and last_host != host_id)
 
+    jailed = _is_jailed(Path(repo))
+    has_handoff = handoff_file.is_file()
+    has_agents_dir = (Path(repo) / ".agents").is_dir()
+
     bpath = bridge_handoff_path
-    if bpath is None and host_id.startswith("antigravity"):
+    if bpath is None and not jailed and host_id.startswith("antigravity"):
         bpath = DEFAULT_BRIDGE_HANDOFF_PATH
 
     bridge_ahead = False
     bridge_summary = ""
     bridge_utc_ts = 0
     bridge_mtime = 0.0
-    if bpath is not None and _safe_is_file(bpath):
+    if (
+        not jailed
+        and has_handoff
+        and has_agents_dir
+        and handoff_mtime > 0.0
+        and bpath is not None
+        and _safe_is_file(bpath)
+    ):
         try:
             bridge_mtime = bpath.stat().st_mtime
             btext = bpath.read_text(encoding="utf-8", errors="ignore")
@@ -385,7 +430,7 @@ def detect_baton_state(
             pass
 
     return {
-        "handoff_exists": handoff_file.is_file(),
+        "handoff_exists": has_handoff,
         "last_host": last_host,
         "current_host": host_id,
         "switched": switched,
@@ -397,7 +442,7 @@ def detect_baton_state(
         "next": next_step,
         "summary": summary,
         "bridge_ahead": bridge_ahead,
-        "bridge_path": str(bpath) if bpath is not None else "",
+        "bridge_path": (str(bpath) if (not jailed and has_handoff and has_agents_dir and bpath is not None) else ""),
         "bridge_summary": bridge_summary,
     }
 
@@ -737,6 +782,8 @@ def format_session_start_lines(
     probe_paths: dict[str, Path] | None = None,
 ) -> list[str]:
     """Return <=2 compact pipe-delimited lines for SessionStart (strictly token-budgeted)."""
+    if _is_jailed(repo, env=env):
+        return ["HOST|id=jailed|jail=strict"]
     host = detect_host(repo, env=env, probe_paths=probe_paths)
     host_id = host["host_id"]
     matrix = load_host_matrix(repo)

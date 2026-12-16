@@ -55,7 +55,7 @@ from verify_wiring import (  # noqa: E402, F401
     check_orphan_calls,
 )
 
-BINARY_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".ttf", ".otf", ".apk", ".dll", ".exe", ".so", ".zip", ".gz", ".tar", ".mp3", ".flac", ".mp4", ".mkv", ".wav")
+BINARY_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".ttf", ".otf", ".apk", ".dll", ".exe", ".so", ".zip", ".gz", ".tar", ".mp3", ".flac", ".mp4", ".mkv", ".wav", ".pyc", ".pyo", ".pyd")
 
 
 def resolve_repo_root(cli_ws: str | None = None) -> Path:
@@ -135,7 +135,7 @@ def get_changed_files(repo: Path, profile: dict[str, Any] | None = None, scan_al
         if " -> " in path_part:
             path_part = path_part.split(" -> ", 1)[1].strip()
         path_part = path_part.strip('"').replace("\\", "/")
-        if path_part:
+        if path_part and "__pycache__/" not in path_part and not path_part.endswith((".pyc", ".pyo", ".pyd")):
             files.append(path_part)
     return sorted(set(files))
 
@@ -679,6 +679,20 @@ def check_code_weight(
     fitness_ratchet.check_code_weight_ratchet(repo, files, profile, fail_sink, warns, scan_all=scan_all)
 
 
+def check_partial_class_ratchet(
+    repo: Path,
+    profile: dict[str, Any],
+    fails: list[str],
+    warns: list[str],
+) -> None:
+    """Enforce aggregated `partial` God-Class ratchet when enabled in `code_weight_limits`."""
+    try:
+        import fitness_ratchet  # noqa: E402
+    except Exception:
+        return
+    fitness_ratchet.check_partial_class_ratchet(repo, profile, fails, warns)
+
+
 def check_fitness_rules(
     repo: Path,
     files: list[str],
@@ -942,7 +956,7 @@ def check_file_budget(
         return
     warn_files = int(fb.get("warn_files") or 850)
     fail_files = int(fb.get("fail_files") or 950)
-    cap_label = int(fb.get("hard_platform_cap") or 999)
+    cap_label = int(fb.get("hard_platform_cap") or fb.get("hard_cap_files") or 999)
     extra_ignore = {str(d).strip() for d in (fb.get("ignore_dirs") or []) if str(d).strip()}
     skip_dirs = set(SKIP_DISCOVERY_DIRS) | {".playwright-cli", ".aistudio"} | extra_ignore
 
@@ -1104,6 +1118,28 @@ def check_capability_activation_contracts(
     warns.extend(res.get("warns") or [])
 
 
+def check_workspace_jail_invariants(
+    repo: Path, profile: dict[str, Any], fails: list[str], warns: list[str]
+) -> None:
+    """Verify `.agents/sandbox.json` jail invariants when present/active + empty-dir baton safety."""
+    try:
+        import workspace_jail  # noqa: E402
+
+        if os.path.lexists(str(Path(repo) / ".agents" / "sandbox.json")) or workspace_jail.is_jail_active(repo):
+            res = workspace_jail.verify_jail_invariants(repo)
+            if not res.get("ok"):
+                fails.append("WORKSPACE_JAIL|Invariant failure: " + ", ".join(str(x) for x in (res.get("issues") or [])))
+    except Exception:
+        pass
+    try:
+        import host_context  # noqa: E402
+
+        if host_context.detect_baton_state(Path("/nonexistent_empty_baton_check"), "antigravity-termux", bridge_handoff_path=Path(__file__)).get("bridge_ahead"):
+            fails.append("HOST_CONTEXT|Empty/unbootstrapped dir falsely triggered bridge_ahead=True.")
+    except Exception:
+        pass
+
+
 VERIFY_CHECKS: list[dict[str, Any]] = []
 
 
@@ -1153,26 +1189,12 @@ def _vc_version_sync(ctx: dict[str, Any]) -> None:
 
 @verify_check("diff_rules", scope="static", cost_ms=15)
 def _vc_diff_rules(ctx: dict[str, Any]) -> None:
-    check_diff_rules(
-        ctx["repo"],
-        ctx["files"],
-        ctx["profile"],
-        ctx["fails"],
-        ctx["warns"],
-        added_lines_override=ctx.get("added_lines_override"),
-    )
+    check_diff_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], added_lines_override=ctx.get("added_lines_override"))
 
 
 @verify_check("key_parity_rules", scope="static", cost_ms=15)
 def _vc_key_parity_rules(ctx: dict[str, Any]) -> None:
-    check_key_parity_rules(
-        ctx["repo"],
-        ctx["files"],
-        ctx["profile"],
-        ctx["fails"],
-        ctx["warns"],
-        added_lines_override=ctx.get("added_lines_override"),
-    )
+    check_key_parity_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], added_lines_override=ctx.get("added_lines_override"))
 
 
 @verify_check("balanced_brackets", scope="static", cost_ms=20)
@@ -1202,26 +1224,19 @@ def _vc_memory_weight(ctx: dict[str, Any]) -> None:
 
 @verify_check("code_weight", scope="static", cost_ms=15)
 def _vc_code_weight(ctx: dict[str, Any]) -> None:
-    check_code_weight(
-        ctx["repo"],
-        ctx["files"],
-        ctx["profile"],
-        ctx["warns"],
-        fails=ctx["fails"],
-        scan_all=ctx["scan_all"],
-    )
+    check_code_weight(ctx["repo"], ctx["files"], ctx["profile"], ctx["warns"], fails=ctx["fails"], scan_all=ctx["scan_all"])
+
+
+@verify_check("partial_class_ratchet", scope="static", cost_ms=40)
+def _vc_partial_class_ratchet(ctx: dict[str, Any]) -> None:
+    import fitness_ratchet  # noqa: E402
+
+    fitness_ratchet.check_partial_class_ratchet(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
 
 
 @verify_check("fitness_rules", scope="static", cost_ms=20)
 def _vc_fitness_rules(ctx: dict[str, Any]) -> None:
-    check_fitness_rules(
-        ctx["repo"],
-        ctx["files"],
-        ctx["profile"],
-        ctx["fails"],
-        ctx["warns"],
-        scan_all=ctx["scan_all"],
-    )
+    check_fitness_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], scan_all=ctx["scan_all"])
 
 
 @verify_check("file_budget", scope="static", cost_ms=20)
@@ -1272,6 +1287,11 @@ def _vc_token_overhead_budget(ctx: dict[str, Any]) -> None:
 @verify_check("capability_activation_contracts", scope="static", cost_ms=10)
 def _vc_capability_activation_contracts(ctx: dict[str, Any]) -> None:
     check_capability_activation_contracts(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
+
+
+@verify_check("workspace_jail_invariants", scope="static", cost_ms=10)
+def _vc_workspace_jail_invariants(ctx: dict[str, Any]) -> None:
+    check_workspace_jail_invariants(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
 
 
 def run_static_checks(

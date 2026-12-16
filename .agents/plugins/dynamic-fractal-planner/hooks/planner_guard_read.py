@@ -67,16 +67,44 @@ def main() -> None:
         payload = json.load(sys.stdin) if not sys.stdin.isatty() else {}
         tool = payload.get("toolCall") or {}
         args = tool.get("args") or {}
-        raw_path = (args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or "").strip()
+        raw_path = (
+            args.get("Path")
+            or args.get("AbsolutePath")
+            or args.get("TargetFile")
+            or args.get("DirectoryPath")
+            or args.get("SearchPath")
+            or args.get("SearchDirectory")
+            or ""
+        ).strip()
+
+        for p_dir in (str(HOOKS_DIR), str(SCRIPTS_DIR)):
+            if p_dir not in sys.path:
+                sys.path.insert(0, p_dir)
+        from planner_state import extract_symbol_map, load_project_profile, normalize_rel_path, record_telemetry, resolve_workspace_status  # noqa: E402
+        import workspace_jail  # noqa: E402
+
+        repo, missing_ws, _ = resolve_workspace_status(payload)
+        if missing_ws:
+            record_telemetry("jail_read_blocked")
+            _deny("DENY|JAIL:missing_workspace_root", payload=payload, repo=repo, rule_sig="DENY:workspace_jail_read")
+            return
         if not raw_path:
             _allow()
             return
 
         norm_path = raw_path.replace("\\", "/")
-        for p_dir in (str(HOOKS_DIR), str(SCRIPTS_DIR)):
-            if p_dir not in sys.path:
-                sys.path.insert(0, p_dir)
-        from planner_state import extract_symbol_map, load_project_profile, normalize_rel_path, record_telemetry, resolve_repo_root  # noqa: E402
+        ok_priv, priv_reason = workspace_jail.check_global_privacy_guard(raw_path, repo, mode="read")
+        if not ok_priv:
+            record_telemetry("privacy_guard_blocked")
+            _deny(priv_reason, payload=payload, repo=repo, rule_sig="DENY:privacy_guard_read")
+            return
+
+        jailed = workspace_jail.is_jail_active(repo)
+        ok_jail, _, jail_reason = workspace_jail.resolve_jailed_path(raw_path, repo, mode="read")
+        if not ok_jail:
+            record_telemetry("jail_read_blocked")
+            _deny(jail_reason, payload=payload, repo=repo, rule_sig="DENY:workspace_jail_read")
+            return
 
         if TRANSCRIPT_RE.search(norm_path):
             record_telemetry("read_blocked_transcript")
@@ -111,7 +139,6 @@ def main() -> None:
         lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
         n_lines = len(lines)
 
-        repo = resolve_repo_root(payload)
         profile = load_project_profile(repo)
         rb = profile.get("read_budget") or {}
         max_full = int(rb.get("max_full_read_lines") or 300)
@@ -179,7 +206,12 @@ def main() -> None:
 
         is_log = (suf == ".log") or p.name.lower().endswith("_log.txt")
         if is_log and n_lines > max_full and not has_small_slice:
-            digest_cli = PLUGIN_ROOT / "scripts" / "log_digest.py"
+            digest_cli: Path | str = PLUGIN_ROOT / "scripts" / "log_digest.py"
+            if jailed:
+                try:
+                    digest_cli = str(Path(digest_cli).resolve().relative_to(repo.resolve()))
+                except Exception:
+                    digest_cli = "log_digest.py"
             record_telemetry("read_blocked_log", {"file": p.name, "lines": n_lines})
             _deny(
                 f"DENY|log `{p.name}`={n_lines}L (>{max_full}L) -> run `python3 {digest_cli} {p}` "
@@ -222,4 +254,7 @@ if __name__ == "__main__":
             record_hook_exception("planner_guard_read.py", exc)
         except Exception:
             pass
-        print('{"decision":"allow"}')
+        if os.environ.get("PLANNER_WORKSPACE_JAIL", "").strip().lower() in ("1", "true", "yes", "strict"):
+            print('{"decision":"deny","reason":"DENY|JAIL:hook_exception"}')
+        else:
+            print('{"decision":"allow"}')
