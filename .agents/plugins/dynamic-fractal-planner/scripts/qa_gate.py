@@ -1209,7 +1209,7 @@ _QA_SUMMARY
 '''
     else:
         script = f'''#!/usr/bin/env python3
-"""Auto-generated Sharded Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`, `max_shards={m_shards}`; PLANNER_TURN_ONLY: `gemini-4-neon-high`, !Execution `hydrogen-high`)."""
+"""Auto-generated Sharded Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`, `max_shards={m_shards}`; PLANNER_TURN_ONLY: `gemini-4-neon-high`, !Execution `helium`/`hydrogen`)."""
 import json, os, pathlib, subprocess, sys, tempfile
 
 REPO_ROOT = {json.dumps(str(repo))}

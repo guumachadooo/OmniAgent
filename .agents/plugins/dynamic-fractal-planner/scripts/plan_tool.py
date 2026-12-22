@@ -696,6 +696,8 @@ def cmd_handoff(args: argparse.Namespace, ws_root: Path) -> int:
     next_act = (args.next or "").strip().replace("\n", " ")
     roadmap = (getattr(args, "roadmap", "") or "").strip().replace("\n", " ")
     wave = (getattr(args, "wave", "") or "").strip().replace("\n", " ")
+    next_phase = (getattr(args, "next_phase", "") or "").strip().lower()
+    next_model = (getattr(args, "next_model", "") or "").strip().replace("\n", " ")
     archives = [str(a).strip().replace("\n", " ") for a in (getattr(args, "archive", None) or []) if str(a).strip()]
 
     if handoff_file.is_file() and (not roadmap or not wave or not archives):
@@ -741,6 +743,26 @@ def cmd_handoff(args: argparse.Namespace, ws_root: Path) -> int:
         lines.append(f"ROADMAP|{roadmap[:180]}")
     if wave:
         lines.append(f"WAVE|{wave[:120]}")
+    next_rec_info: dict[str, Any] = {}
+    if roadmap or wave or next_phase or next_model:
+        try:
+            import model_advisor  # noqa: E402
+
+            prof_ho = load_project_profile(ws_root)
+            next_rec_info = model_advisor.infer_next_handoff_model(
+                ws_root,
+                roadmap=roadmap,
+                wave=wave,
+                next_phase=next_phase,
+                next_model=next_model,
+                profile=prof_ho,
+                host_id=host_id,
+            )
+            lines.append(
+                f"NEXT_MODEL|{next_rec_info['recommended_model']}|phase={next_rec_info['phase']}|why={next_rec_info['why']}"
+            )
+        except Exception:
+            pass
     if archives:
         lines.append(f"ARCHIVE|{', '.join(archives)[:220]} (!read_full; slice only on demand)")
     if summary:
@@ -757,6 +779,11 @@ def cmd_handoff(args: argparse.Namespace, ws_root: Path) -> int:
     handoff_file.parent.mkdir(parents=True, exist_ok=True)
     handoff_file.write_text("\n".join(lines[:20]) + "\n", encoding="utf-8")
     print(f"HANDOFF_WRITTEN|{handoff_file}|lines={len(lines[:20])}")
+    if next_rec_info:
+        print(
+            f"NEXT_CHAT|model={next_rec_info['recommended_model']}|phase={next_rec_info['phase']}|"
+            f"fresh_chat=1|why={next_rec_info['why']}"
+        )
 
     try:
         import error_learner  # noqa: E402
@@ -970,6 +997,35 @@ def cmd_model_mode(args: argparse.Namespace, ws_root: Path) -> int:
         print(f"MODEL_MODE_CLEARED|removed={removed}")
         return 0
     return 1
+
+
+def cmd_model_advise(args: argparse.Namespace, ws_root: Path) -> int:
+    """Deterministic cache-aware Gemini Helium/Neon model advisor for the current repo/wave."""
+    import model_advisor  # noqa: E402
+    from complexity_triage import analyze_prompt  # noqa: E402
+
+    prof = load_project_profile(ws_root)
+    prompt_txt = str(getattr(args, "prompt", "") or "").strip()
+    cur_model = str(getattr(args, "model", "") or "").strip()
+    tri = analyze_prompt(prompt_txt, ws_root) if prompt_txt else {}
+    adv = model_advisor.advise_model(
+        ws_root,
+        profile=prof,
+        current_model=cur_model,
+        prompt=prompt_txt,
+        triage=tri,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(adv, ensure_ascii=False, indent=2))
+        return 0
+    ws = adv.get("wave_state") or {}
+    print(
+        f"MODEL_ADVISE|phase={adv['phase']}|gate={adv['gate_action']}|rec={adv['recommended_model']}|"
+        f"wave={ws.get('wave') or '-'}({ws.get('wave_kind') or '-'},{ws.get('slice_tier') or '-'})|"
+        f"post_plan_fresh_chat={int(bool(adv.get('post_plan_fresh_chat')))}|next_exec={adv.get('next_exec_model') or '-'}|"
+        f"why={adv.get('why') or '-'}"
+    )
+    return 0
 
 
 def cmd_evolve(args: argparse.Namespace, ws_root: Path) -> int:
@@ -1488,6 +1544,8 @@ def main() -> None:
     p_ho.add_argument("--next", default="")
     p_ho.add_argument("--roadmap", default="")
     p_ho.add_argument("--wave", default="")
+    p_ho.add_argument("--next-phase", choices=["planning", "exec_neon", "exec_helium", "qa"], default="")
+    p_ho.add_argument("--next-model", default="")
     p_ho.add_argument("--archive", action="append")
     p_ho.add_argument("--compound-note", default="")
     p_ho.add_argument("--clear", action="store_true")
@@ -1523,6 +1581,11 @@ def main() -> None:
     mm_sub.add_parser("list")
     p_mm_clr = mm_sub.add_parser("clear")
     p_mm_clr.add_argument("model", nargs="?", default="")
+
+    p_ma = sub.add_parser("model-advise", help="Cache-aware Gemini Helium/Neon phase-gate model advisor.")
+    p_ma.add_argument("--prompt", default="")
+    p_ma.add_argument("--model", default="")
+    p_ma.add_argument("--json", action="store_true")
     p_mm_clr.add_argument("--all", action="store_true")
 
     p_evo = sub.add_parser("evolve", help="Classify improvements (project-only / plugin-universal / dual) or record dual sync ledger entries.")
@@ -1698,6 +1761,8 @@ def main() -> None:
         raise SystemExit(cmd_diagnostics(args))
     if args.cmd == "model-mode":
         raise SystemExit(cmd_model_mode(args, ws_root))
+    if args.cmd == "model-advise":
+        raise SystemExit(cmd_model_advise(args, ws_root))
     if args.cmd == "evolve":
         raise SystemExit(cmd_evolve(args, ws_root))
     if args.cmd == "learn":

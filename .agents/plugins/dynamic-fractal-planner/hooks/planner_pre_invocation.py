@@ -316,10 +316,10 @@ def _run_pre_invocation_inner(t0: float) -> None:
     hook_state["model_name"] = model_name
     hook_state["resolved_mode"] = mode
     ml_cur = (model_name or "").strip().lower()
-    if last_input.lstrip().lower().startswith("[plan review]") or ("neon" in ml_cur and "hydrogen" not in ml_cur):
+    if last_input.lstrip().lower().startswith("[plan review]") or ("neon" in ml_cur and "hydrogen" not in ml_cur and "helium" not in ml_cur and "orchestrator" not in ml_cur):
         hook_state["plan_phase"] = "planning"
         hook_state["pending_l3_planner_handoff"] = False
-    elif "hydrogen" in ml_cur:
+    elif "hydrogen" in ml_cur or "helium" in ml_cur:
         hook_state["plan_phase"] = "execution"
 
     inject_lines: list[str] = []
@@ -619,6 +619,41 @@ def _run_pre_invocation_inner(t0: float) -> None:
         except Exception:
             pass
 
+    # Cache-Aware Model Advisor & Phase Gate (evaluate once per new turn; T0 stays 0-char unless SWITCH_FIRST)
+    ma_deferred_cues: list[str] = []
+    if not is_btw_short and is_new_turn:
+        try:
+            from schema_migrations import resolve_delegation_config  # noqa: E402
+            import model_advisor  # noqa: E402
+
+            del_cfg_ma = resolve_delegation_config(profile)
+            ma_cfg = del_cfg_ma.get("model_advisor") if isinstance(del_cfg_ma.get("model_advisor"), dict) else {}
+            if ma_cfg.get("enabled", True):
+                adv = model_advisor.advise_model(
+                    repo,
+                    profile=profile,
+                    current_model=model_name,
+                    prompt=last_input,
+                    triage=triage,
+                )
+                if not ma_cfg.get("phase_gate_switch_first", True) and adv.get("gate_action") == "switch_first":
+                    adv["gate_action"] = "advise_switch"
+                if not ma_cfg.get("pause_after_plan_for_fresh_chat", True):
+                    adv["post_plan_fresh_chat"] = False
+                cues_ma = model_advisor.format_pre_invocation_cues(adv, plan_cli=str(plan_cli))
+                for ma_ln in cues_ma:
+                    if ma_ln.startswith("[MODEL_PHASE_GATE|SWITCH_FIRST"):
+                        skey = f"model_adv:{adv.get('phase')}:switch_first"
+                        _append_within_budget(ma_ln, session_key=skey)
+                    elif not eco_mode and (
+                        tier >= 2
+                        or adv.get("phase") in ("planning", "qa")
+                        or bool((adv.get("wave_state") or {}).get("wave"))
+                    ):
+                        ma_deferred_cues.append(ma_ln)
+        except Exception:
+            pass
+
     # SOTA Blueprint directive (prioritized BEFORE QA_GATE / LENS; session-deduped)
     bp_fmt = str(triage.get("recommended_blueprint_format") or ("mini" if tier <= 1 else ("compact" if tier == 2 else "full")))
     if bp_fmt == "none":
@@ -649,6 +684,9 @@ def _run_pre_invocation_inner(t0: float) -> None:
         )
         if _append_within_budget(bp_first_line, session_key="bp_first"):
             hook_state["blueprint_injected"] = True
+
+    for ma_ln in ma_deferred_cues:
+        _append_within_budget(ma_ln, session_key=f"model_adv_cue:{ma_ln[:32]}")
 
     # Domain-scoped compounding lessons (prioritized BEFORE secondary cues; per-lesson session dedup)
     if not is_btw_short and not eco_mode and not hook_state.get("lessons_injected") and tier >= 1:
@@ -691,7 +729,7 @@ def _run_pre_invocation_inner(t0: float) -> None:
         and tier >= 2
     ):
         qa_line = (
-            f"[QA_GATE|COLD_CTX] 1-bug=1-test + Destroyer(L3->planner_turn,!hydrogen-high; `qa {{prompt|gate}}`): "
+            f"[QA_GATE|COLD_CTX] 1-bug=1-test + Destroyer(L3->planner_turn,!helium/!hydrogen; `qa {{prompt|gate}}`): "
             f"CRIT={int(qa_cfg.get('max_critical', 0))},HIGH={int(qa_cfg.get('max_high', 0))},"
             f"GEOM={int(qa_cfg.get('max_geom', 0))},EXIT={int(qa_cfg.get('max_exit_crash_new', 0))},"
             f"P95<={float(qa_cfg.get('max_frame_p95_ms', 12.0)):.0f}ms."

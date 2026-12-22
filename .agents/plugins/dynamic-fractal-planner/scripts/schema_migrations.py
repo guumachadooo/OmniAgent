@@ -66,7 +66,12 @@ DEFAULT_DELEGATION_CONFIG: dict[str, Any] = {
     "ban_pro_xhigh_alias": True,
     "l3_qa_require_planner_turn": True,
     "l3_planner_model": "gemini-4-neon-high",
-    "execution_phase_model_patterns": ["hydrogen"],
+    "execution_phase_model_patterns": ["hydrogen", "helium"],
+    "model_advisor": {
+        "enabled": True,
+        "phase_gate_switch_first": True,
+        "pause_after_plan_for_fresh_chat": True,
+    },
     "exempt_subagent_types": ["image-generator"],
     "model_tiers": {
         "trivial": "flash_lite",
@@ -83,7 +88,7 @@ DEFAULT_DELEGATION_CONFIG: dict[str, Any] = {
     "sub_subagent": {
         "allow_nesting": True,
         "default_model": "flash_lite",
-        "swarm_medium_model": "gemini-4-hydrogen-medium",
+        "swarm_medium_model": "gemini-helium-medium",
         "allow_medium_tier": True,
     },
     "wave_orchestration": {

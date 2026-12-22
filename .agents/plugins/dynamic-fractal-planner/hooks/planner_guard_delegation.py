@@ -171,15 +171,15 @@ def _is_google_medium_model(model: str, sub_cfg: dict[str, Any]) -> bool:
     ml = (model or "").strip().lower()
     if not ml:
         return False
-    swarm_med = str(sub_cfg.get("swarm_medium_model") or "gemini-4-hydrogen-medium").strip().lower()
-    return ml == swarm_med or ml == "gemini-4-neon-medium" or (ml.startswith("gemini-") and ml.endswith("-medium"))
+    swarm_med = str(sub_cfg.get("swarm_medium_model") or "gemini-helium-medium").strip().lower()
+    return ml == swarm_med or ml in ("gemini-4-neon-medium", "gemini-helium-medium", "gemini-4-hydrogen-medium") or (ml.startswith("gemini-") and ml.endswith("-medium"))
 
 
 def _is_execution_phase_model(model: str, cfg: dict[str, Any]) -> bool:
     ml = (model or "").strip().lower()
     if not ml:
         return False
-    pats = cfg.get("execution_phase_model_patterns") or ["hydrogen"]
+    pats = cfg.get("execution_phase_model_patterns") or ["hydrogen", "helium"]
     return any(str(p).strip().lower() in ml for p in pats if str(p).strip())
 
 

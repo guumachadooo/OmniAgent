@@ -4792,7 +4792,7 @@ class TestV216SubSubagentTiering(unittest.TestCase):
         expected_sub = {
             "allow_nesting": True,
             "default_model": "flash_lite",
-            "swarm_medium_model": "gemini-4-hydrogen-medium",
+            "swarm_medium_model": "gemini-helium-medium",
             "allow_medium_tier": True,
         }
         self.assertEqual(m4["delegation"]["sub_subagent"], expected_sub)
@@ -4805,7 +4805,7 @@ class TestV216SubSubagentTiering(unittest.TestCase):
         resolved = schema_migrations.resolve_delegation_config(v5_partial)
         self.assertTrue(resolved["sub_subagent"]["allow_nesting"])
         self.assertEqual(resolved["sub_subagent"]["default_model"], "flash_lite")
-        self.assertEqual(resolved["sub_subagent"]["swarm_medium_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(resolved["sub_subagent"]["swarm_medium_model"], "gemini-helium-medium")
         self.assertFalse(resolved["sub_subagent"]["allow_medium_tier"])
 
     def test_v216_guard_nested_sub_subagent_and_swarm_medium_low(self) -> None:
@@ -9754,7 +9754,7 @@ class TestV2300SotaOssPartialRatchetShardedQa(unittest.TestCase):
 
         cfg = sm.resolve_delegation_config(None)
         self.assertTrue(cfg.get("ban_pro_xhigh_alias"))
-        self.assertEqual(cfg["sub_subagent"]["swarm_medium_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(cfg["sub_subagent"]["swarm_medium_model"], "gemini-helium-medium")
 
         for fn, args in (
             (gd._check_invoke_subagent, {"TypeName": "research", "Role": "Audit [L3]", "Prompt": "audit dsp math", "Model": "pro"}),
@@ -9785,7 +9785,7 @@ class TestV2300SotaOssPartialRatchetShardedQa(unittest.TestCase):
         cfg = sm.resolve_delegation_config(None)
         self.assertTrue(cfg.get("l3_qa_require_planner_turn"))
         self.assertEqual(cfg.get("l3_planner_model"), "gemini-4-neon-high")
-        self.assertEqual(cfg.get("execution_phase_model_patterns"), ["hydrogen"])
+        self.assertEqual(cfg.get("execution_phase_model_patterns"), ["hydrogen", "helium"])
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -10041,6 +10041,129 @@ def _stamp_plugin_tests_passed() -> None:
         hook_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+class TestV2310CacheAwareModelAdvisor(unittest.TestCase):
+    """v2.31.0: Cache-aware Gemini Helium/Neon phase-gate advisor, seeded Helium mode & auto NEXT_MODEL handoff."""
+
+    def test_seeded_helium_and_l3_guard_blocks_helium_exec(self) -> None:
+        import model_mode_cache as mmc  # noqa: E402
+        import planner_guard_delegation as gd  # noqa: E402
+        import schema_migrations as sm  # noqa: E402
+
+        self.assertEqual(mmc.SEEDED_MODEL_MODES["gemini-helium"]["mode"], "lean")
+        cfg = sm.resolve_delegation_config(None)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            art = Path(tmp) / "art"
+            (repo / ".git").mkdir(parents=True)
+            art.mkdir(parents=True)
+            p_he = {"workspace": str(repo), "artifactDir": str(art), "modelName": "gemini-helium-high"}
+            hit = gd._check_invoke_subagent(
+                {"TypeName": "self", "Role": "QA Destroyer [L3]", "Prompt": "cold-ctx QA audit", "Model": "inherit"},
+                cfg,
+                payload=p_he,
+                repo=repo,
+            )
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit[1], "DENY:l3_qa_planner_turn_only")
+
+    def test_phase_gate_and_auto_handoff_next_model(self) -> None:
+        import model_advisor as ma  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".agents" / "docs" / "blueprints").mkdir(parents=True)
+            bp = repo / ".agents" / "docs" / "blueprints" / "BP_DEMO.md"
+            bp.write_text(
+                "BP_META|id=BP_DEMO|status=ACTIVE|h1_wave=W4\n"
+                "SLICE|W3|UI polish|a->b|ok\n"
+                "SLICE_DAG|W3|deps=none|writes=ui.cs|reads=none|locks=none|tier=L2\n"
+                "SLICE|W4|Service worker|a->b|ok\n"
+                "SLICE_DAG|W4|deps=W3|writes=svc.cs|reads=none|locks=proot_build,manifest|tier=L3\n"
+                "STUB|W6|Future H2 extension -> gate: zero regressions.\n",
+                encoding="utf-8",
+            )
+            ho = repo / ".agents" / "docs" / "HANDOFF.md"
+
+            # 1) W4 (L3 + proot_build) -> exec_neon (Gemini Neon Medium); Helium triggers advise_switch
+            ho.write_text("# Session Handoff\nROADMAP|.agents/docs/blueprints/BP_DEMO.md\nWAVE|W4\n", encoding="utf-8")
+            adv_w4 = ma.advise_model(repo, current_model="gemini-helium-high", prompt="continua", host_id="antigravity-termux")
+            self.assertEqual(adv_w4["phase"], "exec_neon")
+            self.assertEqual(adv_w4["recommended_model"], "Gemini Neon (Medium)")
+            self.assertEqual(adv_w4["gate_action"], "advise_switch")
+
+            # 2) W3 (L2, no heavy locks) -> exec_helium (Gemini Helium High); Neon High advises switch
+            ho.write_text("# Session Handoff\nROADMAP|.agents/docs/blueprints/BP_DEMO.md\nWAVE|W3\n", encoding="utf-8")
+            adv_w3 = ma.advise_model(repo, current_model="gemini-4-neon-high", prompt="continua", host_id="antigravity-termux")
+            self.assertEqual(adv_w3["phase"], "exec_helium")
+            self.assertEqual(adv_w3["recommended_model"], "Gemini Helium (High)")
+            self.assertEqual(adv_w3["gate_action"], "advise_switch")
+
+            # 3) W6 (STUB|) on Helium -> planning phase + SWITCH_FIRST hard stop
+            ho.write_text("# Session Handoff\nROADMAP|.agents/docs/blueprints/BP_DEMO.md\nWAVE|W6\n", encoding="utf-8")
+            adv_w6_he = ma.advise_model(repo, current_model="gemini-helium-high", prompt="continua", host_id="antigravity-termux")
+            self.assertEqual(adv_w6_he["phase"], "planning")
+            self.assertEqual(adv_w6_he["recommended_model"], "Gemini Neon (High)")
+            self.assertEqual(adv_w6_he["gate_action"], "switch_first")
+            cues = ma.format_pre_invocation_cues(adv_w6_he)
+            self.assertTrue(any("MODEL_PHASE_GATE|SWITCH_FIRST" in c for c in cues))
+
+            # 4) W6 (STUB|) on Neon High -> ok + PLAN_THEN_FRESH_CHAT pause cue
+            adv_w6_ne = ma.advise_model(repo, current_model="gemini-4-neon-high", prompt="continua", host_id="antigravity-termux")
+            self.assertEqual(adv_w6_ne["gate_action"], "ok")
+            self.assertTrue(adv_w6_ne["post_plan_fresh_chat"])
+            cues_ne = ma.format_pre_invocation_cues(adv_w6_ne)
+            self.assertTrue(any("PLAN_THEN_FRESH_CHAT" in c for c in cues_ne))
+
+            # 5) Explicit user override bypasses switch_first
+            adv_ovr = ma.advise_model(repo, current_model="gemini-helium-high", prompt="continua mesmo assim", host_id="antigravity-termux")
+            self.assertEqual(adv_ovr["gate_action"], "ok")
+
+            # 6) Orchestrator always triggers switch_first on planning and advise_switch on exec
+            adv_orch = ma.advise_model(repo, current_model="gemini-pro-orchestrator-neon", prompt="continua", host_id="antigravity-termux")
+            self.assertEqual(adv_orch["gate_action"], "switch_first")
+
+            # 7) infer_next_handoff_model produces expected NEXT_MODEL for W4 vs W3 vs W6
+            self.assertEqual(ma.infer_next_handoff_model(repo, roadmap=str(bp), wave="W4", host_id="antigravity-termux")["recommended_model"], "Gemini Neon (Medium)")
+            self.assertEqual(ma.infer_next_handoff_model(repo, roadmap=str(bp), wave="W3", host_id="antigravity-termux")["recommended_model"], "Gemini Helium (High)")
+            self.assertEqual(ma.infer_next_handoff_model(repo, roadmap=str(bp), wave="W6", host_id="antigravity-termux")["recommended_model"], "Gemini Neon (High)")
+
+
+class TestV2311AsyncYieldAntiThoughtLeak(unittest.TestCase):
+    """Ensure no plugin rule/skill/hook instructs forced `empty reply (0 text)` async yields."""
+
+    def test_v2311_no_empty_reply_directives_and_clean_polling_guidance(self) -> None:
+        forbidden = ("empty reply (0 text", "+empty reply", "+ empty reply", "w/ empty reply")
+        for rel in (
+            "rules/AGENTS.md",
+            "skills/dynamic-planner/SKILL.md",
+            "hooks/planner_guard_polling.py",
+        ):
+            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            low = text.lower()
+            for bad in forbidden:
+                self.assertNotIn(bad, low, f"{rel} still contains `{bad}` which triggers Neon thought leakage")
+
+        rules_text = (PLUGIN_ROOT / "rules/AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("1 short status line", rules_text)
+        self.assertIn("[Background Task Notification]", rules_text)
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as art:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True)
+            rc, err, deny_sched = run_hook(
+                "planner_guard_polling.py",
+                {
+                    "workspacePaths": [str(repo)],
+                    "artifactDirectoryPath": art,
+                    "toolCall": {"name": "schedule", "args": {"DurationSeconds": 15, "Prompt": "check build"}},
+                },
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(deny_sched["decision"], "deny")
+            self.assertIn("brief 1-line status", deny_sched["reason"])
+            self.assertNotIn("w/ empty reply", deny_sched["reason"])
 
 
 def main() -> int:

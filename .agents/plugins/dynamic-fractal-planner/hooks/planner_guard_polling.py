@@ -80,7 +80,7 @@ def _check_schedule(args: dict[str, Any]) -> tuple[str, str] | None:
     if has_poll_prompt or is_short_uncond:
         return (
             "DENY|anti_poll: timer polling via `schedule` wastes turns. "
-            "Use reactive wakeup (`NotificationTimeoutSeconds` on `run_command` + end turn w/ empty reply) "
+            "Use reactive wakeup (`NotificationTimeoutSeconds` on `run_command` + end turn with a brief 1-line status, NEVER empty/0-text reply) "
             "or blocking `gh run watch --exit-status --compact`.",
             "DENY:anti_poll:schedule",
         )
@@ -117,7 +117,7 @@ def _check_manage_task(args: dict[str, Any], payload: dict[str, Any]) -> tuple[s
         return (
             f"DENY|anti_poll: repeated `manage_task({action})` for `{key}` within "
             f"{int(TASK_POLL_COOLDOWN_SEC)}s ({elapsed}s ago). "
-            "Wait for reactive wakeup (end turn w/ empty reply) instead of polling.",
+            "Wait for reactive wakeup (end turn with a brief 1-line status, NEVER empty/0-text reply) instead of polling.",
             f"DENY:anti_poll:manage_task:{key[:24]}",
         )
 

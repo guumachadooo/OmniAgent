@@ -1329,7 +1329,7 @@ async def run_stage2_solver(sv, synth):
 
 phase("Stage 1: Bounded Scouts (flash)")
 synth = synthesize_stage1(await run_bounded_parallel(SCOUTS, run_stage1_scout, MAX_CONCURRENCY))
-# Stage 2/3 [L3] (`inherit`) MUST run from Planning turn (`gemini-4-neon-high`), !Execution `hydrogen-high`.
+# Stage 2/3 [L3] (`inherit`) MUST run from Planning turn (`gemini-4-neon-high`), !Execution `helium`/`hydrogen`.
 phase("Stage 2: Blind Solvers (inherit [L3])")
 masked = mask_stage2_proposals(await run_bounded_parallel(SOLVERS, lambda sv: run_stage2_solver(sv, synth), MAX_CONCURRENCY))
 phase("Stage 3: Cold Red-Team (inherit [L3])")

@@ -267,6 +267,7 @@ def main() -> None:
             if h_lines:
                 roadmap_ref = ""
                 wave_ref = ""
+                next_model_ref = ""
                 archive_refs: list[str] = []
                 body_lines: list[str] = []
                 for ln in h_lines:
@@ -275,6 +276,8 @@ def main() -> None:
                         roadmap_ref = s_ln[8:].strip()
                     elif s_ln.startswith("WAVE|"):
                         wave_ref = s_ln[5:].strip()
+                    elif s_ln.startswith("NEXT_MODEL|"):
+                        next_model_ref = s_ln[11:].split("|", 1)[0].strip()
                     elif s_ln.startswith("ARCHIVE|"):
                         archive_refs.append(s_ln[8:].split("(", 1)[0].strip())
                     else:
@@ -289,6 +292,8 @@ def main() -> None:
                     bridge = f"WAVE_BRIDGE|roadmap={roadmap_ref or '-'}|wave={wave_ref or '-'}"
                     if archive_refs:
                         bridge += "|archive=" + ",".join(a for a in archive_refs if a)[:120]
+                    if next_model_ref:
+                        bridge += f"|next_model={next_model_ref[:40]}"
                     lines.append(bridge)
                     actionable = [
                         ln.strip()
@@ -461,6 +466,20 @@ def main() -> None:
                 lines.append(
                     f"DIAGNOSTICS|{diag_total} anomaly(ies) ({diag_unique} unique) in `.diagnostics/anomalies.jsonl` -> run `python3 {plan_ref} diag` to inspect"
                 )
+
+        try:
+            import model_advisor  # noqa: E402
+            from schema_migrations import resolve_delegation_config  # noqa: E402
+
+            del_ss = resolve_delegation_config(profile)
+            ma_ss = del_ss.get("model_advisor") if isinstance(del_ss.get("model_advisor"), dict) else {}
+            if ma_ss.get("enabled", True) and model_name:
+                adv_ss = model_advisor.advise_model(repo, profile=profile, current_model=model_name)
+                ma_line = model_advisor.format_session_start_advisor(adv_ss)
+                if ma_line:
+                    lines.append(ma_line)
+        except Exception:
+            pass
 
         try:
             import coherence_engine  # noqa: E402
