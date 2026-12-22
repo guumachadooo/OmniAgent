@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -66,13 +68,7 @@ def resolve_repo_root(cli_ws: str | None = None) -> Path:
         return Path(env_ws).expanduser().resolve()
     cwd = Path.cwd()
     try:
-        res = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        res = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3, check=False)
         if res.returncode == 0 and res.stdout.strip():
             return Path(res.stdout.strip())
     except Exception:
@@ -118,13 +114,7 @@ def discover_workspace_files(repo: Path, profile: dict[str, Any] | None = None) 
 def get_changed_files(repo: Path, profile: dict[str, Any] | None = None, scan_all: bool = False) -> list[str]:
     if scan_all or not (repo / ".git").exists():
         return discover_workspace_files(repo, profile)
-    res = subprocess.run(
-        ["git", "-C", str(repo), "status", "--porcelain", "-uall"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    res = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5, check=False)
     if res.returncode != 0:
         return []
     files: list[str] = []
@@ -140,15 +130,19 @@ def get_changed_files(repo: Path, profile: dict[str, Any] | None = None, scan_al
     return sorted(set(files))
 
 
-def get_added_lines(repo: Path, rel_path: str) -> list[tuple[int, str]]:
+class _AddedLinesScope:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.data: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        self.inflight: set[tuple[str, str]] = set()
+
+
+_ADDED_LINES_LOCAL = threading.local()
+
+
+def _compute_added_lines(repo: Path, rel_path: str) -> list[tuple[int, str]]:
     if (repo / ".git").exists():
-        res = subprocess.run(
-            ["git", "-C", str(repo), "diff", "-U0", "HEAD", "--", rel_path],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        res = subprocess.run(["git", "-C", str(repo), "diff", "-U0", "HEAD", "--", rel_path], capture_output=True, text=True, timeout=5, check=False)
         added: list[tuple[int, str]] = []
         if res.returncode == 0 and res.stdout.strip():
             cur_line = 0
@@ -160,21 +154,36 @@ def get_added_lines(repo: Path, rel_path: str) -> list[tuple[int, str]]:
                     added.append((cur_line, ln[1:]))
                     cur_line += 1
             return added
-
-        st = subprocess.run(
-            ["git", "-C", str(repo), "ls-files", "--error-unmatch", "--", rel_path],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        st = subprocess.run(["git", "-C", str(repo), "ls-files", "--error-unmatch", "--", rel_path], capture_output=True, text=True, timeout=3, check=False)
         if st.returncode == 0:
             return []
-
     full = repo / rel_path
     if full.is_file():
         return [(i, ln) for i, ln in enumerate(full.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1)]
     return []
+
+
+def get_added_lines(repo: Path, rel_path: str) -> list[tuple[int, str]]:
+    scope: _AddedLinesScope | None = getattr(_ADDED_LINES_LOCAL, "scope", None)
+    if scope is None:
+        return _compute_added_lines(repo, rel_path)
+    key = (str(repo), rel_path)
+    with scope.cond:
+        while key in scope.inflight:
+            scope.cond.wait()
+        if key in scope.data:
+            return list(scope.data[key])
+        scope.inflight.add(key)
+    added: list[tuple[int, str]] | None = None
+    try:
+        added = _compute_added_lines(repo, rel_path)
+        return list(added)
+    finally:
+        with scope.cond:
+            scope.inflight.discard(key)
+            if added is not None:
+                scope.data[key] = added
+            scope.cond.notify_all()
 
 
 def strip_line_comment(line: str) -> str:
@@ -1171,123 +1180,98 @@ def verify_check(
 def _vc_universal_syntax(ctx: dict[str, Any]) -> None:
     check_universal_syntax(ctx["repo"], ctx["files"], ctx["fails"])
 
-
 @verify_check("csharp_syntax_deep", scope="static", cost_ms=30)
 def _vc_csharp_syntax_deep(ctx: dict[str, Any]) -> None:
     check_csharp_syntax_deep(ctx["repo"], ctx["files"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("file_guards_state", scope="static", cost_ms=5)
 def _vc_file_guards_state(ctx: dict[str, Any]) -> None:
     check_file_guards_state(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
 
-
 @verify_check("version_sync", scope="static", cost_ms=5)
 def _vc_version_sync(ctx: dict[str, Any]) -> None:
     check_version_sync(ctx["repo"], ctx["profile"], ctx["warns"])
-
 
 @verify_check("diff_rules", scope="static", cost_ms=15)
 def _vc_diff_rules(ctx: dict[str, Any]) -> None:
     check_diff_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], added_lines_override=ctx.get("added_lines_override"))
 
-
 @verify_check("key_parity_rules", scope="static", cost_ms=15)
 def _vc_key_parity_rules(ctx: dict[str, Any]) -> None:
     check_key_parity_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], added_lines_override=ctx.get("added_lines_override"))
-
 
 @verify_check("balanced_brackets", scope="static", cost_ms=20)
 def _vc_balanced_brackets(ctx: dict[str, Any]) -> None:
     check_balanced_brackets(ctx["repo"], ctx["files"], ctx["fails"], ctx["warns"])
 
-
 @verify_check("secrets_and_conflicts", scope="static", cost_ms=15)
 def _vc_secrets_and_conflicts(ctx: dict[str, Any]) -> None:
     check_secrets_and_conflicts_files(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"])
-
 
 @verify_check("orphan_calls", scope="static", cost_ms=15)
 def _vc_orphan_calls(ctx: dict[str, Any]) -> None:
     check_orphan_calls(ctx["repo"], ctx["files"], ctx["warns"])
 
-
 @verify_check("forward_wiring", scope="static", cost_ms=20)
 def _vc_forward_wiring(ctx: dict[str, Any]) -> None:
     check_forward_wiring(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("memory_weight", scope="static", cost_ms=5)
 def _vc_memory_weight(ctx: dict[str, Any]) -> None:
     check_memory_weight(ctx["repo"], ctx["profile"], ctx["warns"])
 
-
 @verify_check("code_weight", scope="static", cost_ms=15)
 def _vc_code_weight(ctx: dict[str, Any]) -> None:
     check_code_weight(ctx["repo"], ctx["files"], ctx["profile"], ctx["warns"], fails=ctx["fails"], scan_all=ctx["scan_all"])
 
-
 @verify_check("partial_class_ratchet", scope="static", cost_ms=40)
 def _vc_partial_class_ratchet(ctx: dict[str, Any]) -> None:
     import fitness_ratchet  # noqa: E402
-
     fitness_ratchet.check_partial_class_ratchet(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("fitness_rules", scope="static", cost_ms=20)
 def _vc_fitness_rules(ctx: dict[str, Any]) -> None:
     check_fitness_rules(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], scan_all=ctx["scan_all"])
 
-
 @verify_check("file_budget", scope="static", cost_ms=20)
 def _vc_file_budget(ctx: dict[str, Any]) -> None:
     check_file_budget(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("host_matrix_coverage", scope="static", cost_ms=15)
 def _vc_host_matrix_coverage(ctx: dict[str, Any]) -> None:
     check_host_matrix_coverage(ctx["repo"], ctx["fails"], ctx["warns"])
 
-
 @verify_check("build_lessons_timelessness", scope="static", cost_ms=10)
 def _vc_build_lessons_timelessness(ctx: dict[str, Any]) -> None:
     check_build_lessons_timelessness(ctx["repo"], ctx["files"], ctx["fails"])
-
 
 @verify_check("blueprint_quality", scope="static", cost_ms=25)
 def _vc_blueprint_quality(ctx: dict[str, Any]) -> None:
     check_blueprint_quality(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"])
 
-
 @verify_check("adversarial_qa_contracts", scope="static", cost_ms=20)
 def _vc_adversarial_qa_contracts(ctx: dict[str, Any]) -> None:
     check_adversarial_qa_contracts(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("plugin_sync_parity", scope="static", cost_ms=25)
 def _vc_plugin_sync_parity(ctx: dict[str, Any]) -> None:
     check_plugin_sync_parity(ctx["repo"], ctx["files"], ctx["warns"], scan_all=ctx["scan_all"])
 
-
 @verify_check("coherence_local", scope="static", cost_ms=20)
 def _vc_coherence_local(ctx: dict[str, Any]) -> None:
     check_coherence_local(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("meta_gov_t0_anchors", scope="static", cost_ms=20)
 def _vc_meta_gov_t0_anchors(ctx: dict[str, Any]) -> None:
     check_meta_gov_t0_anchors(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
 
-
 @verify_check("token_overhead_budget", scope="static", cost_ms=25)
 def _vc_token_overhead_budget(ctx: dict[str, Any]) -> None:
     check_token_overhead_budget(ctx["repo"], ctx["files"], ctx["profile"], ctx["fails"], ctx["warns"], scan_all=ctx["scan_all"])
 
-
 @verify_check("capability_activation_contracts", scope="static", cost_ms=10)
 def _vc_capability_activation_contracts(ctx: dict[str, Any]) -> None:
     check_capability_activation_contracts(ctx["repo"], ctx["profile"], ctx["fails"], ctx["warns"])
-
 
 @verify_check("workspace_jail_invariants", scope="static", cost_ms=10)
 def _vc_workspace_jail_invariants(ctx: dict[str, Any]) -> None:
@@ -1306,22 +1290,43 @@ def run_static_checks(
     files = list(changed) if changed is not None else get_changed_files(repo, profile, scan_all=scan_all)
     fails: list[str] = []
     warns: list[str] = []
-    ctx: dict[str, Any] = {
+    base_ctx: dict[str, Any] = {
         "repo": repo,
         "profile": profile,
         "files": files,
-        "fails": fails,
-        "warns": warns,
         "scan_all": scan_all,
         "added_lines_override": added_lines_override,
     }
-    for entry in VERIFY_CHECKS:
-        if entry["scope"] != "static":
-            continue
-        allowed_hosts = entry.get("hosts") or ("all",)
-        if "all" not in allowed_hosts and host_id not in allowed_hosts:
-            continue
-        entry["fn"](ctx)
+    eligible = [
+        entry
+        for entry in VERIFY_CHECKS
+        if entry["scope"] == "static"
+        and ("all" in (entry.get("hosts") or ("all",)) or host_id in (entry.get("hosts") or ("all",)))
+    ]
+
+    scope = _AddedLinesScope()
+
+    def _run_one(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
+        prev_scope = getattr(_ADDED_LINES_LOCAL, "scope", None)
+        _ADDED_LINES_LOCAL.scope = scope
+        sub_fails: list[str] = []
+        sub_warns: list[str] = []
+        try:
+            entry["fn"]({**base_ctx, "fails": sub_fails, "warns": sub_warns})
+        finally:
+            _ADDED_LINES_LOCAL.scope = prev_scope
+        return sub_fails, sub_warns
+
+    if os.environ.get("VERIFY_SEQ") == "1" or len(eligible) <= 1:
+        for entry in eligible:
+            sf, sw = _run_one(entry)
+            fails.extend(sf)
+            warns.extend(sw)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(eligible))) as pool:
+            for sf, sw in pool.map(_run_one, eligible):
+                fails.extend(sf)
+                warns.extend(sw)
 
     extra_rel, pending_extra = get_pending_extra_requests(repo, profile)
     if pending_extra:
@@ -1377,14 +1382,7 @@ def run_plugin_tests(plugin_root: Path, fails: list[str], fast: bool = True) -> 
     ):
         cmd.append("--fast")
     print(f"Running plugin regression suite: `{test_script}`")
-    res = subprocess.run(
-        cmd,
-        cwd=str(plugin_root),
-        capture_output=True,
-        text=True,
-        timeout=480,
-        check=False,
-    )
+    res = subprocess.run(cmd, cwd=str(plugin_root), capture_output=True, text=True, timeout=480, check=False)
     if res.returncode == 0:
         combined = [ln.strip() for ln in (res.stderr + "\n" + res.stdout).splitlines() if ln.strip()]
         summary = [ln for ln in combined if ln.startswith("Ran ") or ln == "OK" or ln.startswith("OK ")]
@@ -1478,13 +1476,7 @@ def main() -> None:
     if args.git_stat and (repo / ".git").exists():
         for gargs in (["status", "-s"], ["diff", "--stat"]):
             try:
-                gres = subprocess.run(
-                    ["git", "-C", str(repo), *gargs],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
+                gres = subprocess.run(["git", "-C", str(repo), *gargs], capture_output=True, text=True, timeout=3, check=False)
                 if gres.returncode == 0 and gres.stdout.strip():
                     print(gres.stdout.rstrip())
             except Exception:

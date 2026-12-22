@@ -175,6 +175,97 @@ def _is_google_medium_model(model: str, sub_cfg: dict[str, Any]) -> bool:
     return ml == swarm_med or ml == "gemini-4-neon-medium" or (ml.startswith("gemini-") and ml.endswith("-medium"))
 
 
+def _is_execution_phase_model(model: str, cfg: dict[str, Any]) -> bool:
+    ml = (model or "").strip().lower()
+    if not ml:
+        return False
+    pats = cfg.get("execution_phase_model_patterns") or ["hydrogen"]
+    return any(str(p).strip().lower() in ml for p in pats if str(p).strip())
+
+
+def _is_planner_model(model: str, cfg: dict[str, Any]) -> bool:
+    ml = (model or "").strip().lower()
+    return bool(ml) and ("neon" in ml) and not _is_execution_phase_model(ml, cfg)
+
+
+def _is_l3_or_cold_qa_call(text: str, tier_val: str = "") -> bool:
+    tu = (tier_val or "").strip().upper()
+    if tu in ("L3", "[L3]"):
+        return True
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    direct_tokens = (
+        "[l3]",
+        "cold_context_adversarial_qa_destroyer",
+        "qa destroyer",
+        "qa_destroyer",
+        "plane2_meta_audit",
+        "adversarial qa",
+        "dfp_qa_loop_",
+    )
+    if any(tok in low for tok in direct_tokens):
+        return True
+    has_cold = any(tok in low for tok in ("cold-ctx", "cold-context", "cold context", "cold red-team", "cold red team"))
+    has_audit = any(tok in low for tok in ("qa", "destroyer", "audit", "red-team", "red team", "review", "pre-mortem", "premortem"))
+    return has_cold and has_audit
+
+
+def _resolve_caller_exec_context(
+    payload: dict[str, Any] | None,
+    repo: Path | None = None,
+) -> tuple[str, str, Path | None, dict[str, Any]]:
+    if not isinstance(payload, dict) or not payload:
+        return "", "", None, {}
+    raw_model = str(payload.get("modelName") or payload.get("model_name") or "").strip()
+    hook_file: Path | None = None
+    hook_state: dict[str, Any] = {}
+    try:
+        _ensure_paths()
+        from planner_state import get_paths, load_json  # noqa: E402
+
+        _, _, _, hf = get_paths(payload)
+        hook_file = hf
+        loaded = load_json(hf)
+        if isinstance(loaded, dict):
+            hook_state = loaded
+    except Exception:
+        hook_file = None
+        hook_state = {}
+    caller_model = raw_model or str(hook_state.get("model_name") or "").strip()
+    plan_phase = str(hook_state.get("plan_phase") or "").strip().lower()
+    return caller_model, plan_phase, hook_file, hook_state
+
+
+def _is_execution_phase_context(caller_model: str, plan_phase: str, cfg: dict[str, Any]) -> bool:
+    if _is_planner_model(caller_model, cfg):
+        return False
+    if _is_execution_phase_model(caller_model, cfg):
+        return True
+    return (plan_phase or "").strip().lower() == "execution"
+
+
+def _mark_pending_l3_handoff(hook_file: Path | None, hook_state: dict[str, Any]) -> None:
+    if hook_file is None or not isinstance(hook_state, dict):
+        return
+    try:
+        _ensure_paths()
+        from planner_state import save_json  # noqa: E402
+
+        hook_state["pending_l3_planner_handoff"] = True
+        save_json(hook_file, hook_state)
+    except Exception:
+        pass
+
+
+def _l3_planner_deny(cfg: dict[str, Any], offender: str) -> tuple[str, str]:
+    planner_mdl = str(cfg.get("l3_planner_model") or "gemini-4-neon-high").strip() or "gemini-4-neon-high"
+    return (
+        f"DENY|l3_qa_planner_turn_only: [L3]/Cold-Ctx QA cannot run on Execution model (`{offender}`) -> STOP and call `enter_plan_mode` to hand back to Planning turn (`{planner_mdl}`) BEFORE running QA or shipping.",
+        "DENY:l3_qa_planner_turn_only",
+    )
+
+
 def _check_invoke_subagent(
     args: dict[str, Any],
     cfg: dict[str, Any],
@@ -221,6 +312,12 @@ def _check_invoke_subagent(
             "DENY:no_pro_xhigh",
         )
     prompt_role = f"{args.get('Role') or args.get('role') or ''} {args.get('Prompt') or args.get('prompt') or ''}".lower()
+    caller_model, plan_phase, hook_file, hook_state = _resolve_caller_exec_context(payload, repo)
+    if cfg.get("l3_qa_require_planner_turn", True) and _is_l3_or_cold_qa_call(prompt_role):
+        in_exec = _is_execution_phase_context(caller_model, plan_phase, cfg)
+        if _is_execution_phase_model(model, cfg) or (ml == "inherit" and in_exec):
+            _mark_pending_l3_handoff(hook_file, hook_state)
+            return _l3_planner_deny(cfg, caller_model or model)
     sub_cfg = cfg.get("sub_subagent") if isinstance(cfg.get("sub_subagent"), dict) else {}
     allow_nesting = bool(sub_cfg.get("allow_nesting", True))
     allow_medium_tier = bool(sub_cfg.get("allow_medium_tier", True))
@@ -321,6 +418,12 @@ def _check_swarm(
     allow_nesting = bool(sub_cfg.get("allow_nesting", True))
     allow_medium_tier = bool(sub_cfg.get("allow_medium_tier", True))
     brief_txt = f"{args.get('name') or args.get('Name') or ''} {args.get('brief') or args.get('Brief') or ''}".lower()
+    caller_model, plan_phase, hook_file, hook_state = _resolve_caller_exec_context(payload, repo)
+    if cfg.get("l3_qa_require_planner_turn", True) and _is_l3_or_cold_qa_call(brief_txt):
+        in_exec = _is_execution_phase_context(caller_model, plan_phase, cfg)
+        if _is_execution_phase_model(model, cfg) or (model.lower() == "inherit" and in_exec):
+            _mark_pending_l3_handoff(hook_file, hook_state)
+            return _l3_planner_deny(cfg, caller_model or model)
 
     if not allow_nesting and any(m in brief_txt for m in NESTING_MARKERS):
         return (
@@ -415,10 +518,20 @@ class _L3GuardedModel:
 class _WorkflowAstAuditor(ast.NodeVisitor):
     """Stdlib AST auditor enforcing workflow model routing, subprocess allowlist, heavy-op ban, and Termux width."""
 
-    def __init__(self, script_src: str, cfg: dict[str, Any], repo: Path | None = None) -> None:
+    def __init__(
+        self,
+        script_src: str,
+        cfg: dict[str, Any],
+        repo: Path | None = None,
+        *,
+        in_exec_phase: bool = False,
+        caller_label: str = "",
+    ) -> None:
         self.script_src = script_src
         self.cfg = cfg
         self.repo = repo
+        self.in_exec_phase = bool(in_exec_phase)
+        self.caller_label = caller_label
         wo_cfg = cfg.get("wave_orchestration") if isinstance(cfg, dict) and isinstance(cfg.get("wave_orchestration"), dict) else {}
         self.enforce_termux_width = bool(wo_cfg.get("enforce_termux_width_guard", False))
         self.termux_max_width = max(0, int(wo_cfg.get("max_width_termux") or 0))
@@ -987,6 +1100,9 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
                 "DENY|no_pro_xhigh: `Model='pro'` resolves to forbidden `xhigh` on Antigravity -> use `'inherit'` (tagged `[L3]`/`[inherit]`) in `invoke_subagent`/`run_workflow` or `'gemini-4-neon-medium'` in `/swarm`.",
                 "DENY:no_pro_xhigh",
             )
+        if self.cfg.get("l3_qa_require_planner_turn", True) and _is_l3_or_cold_qa_call(ctx_text, tier_val):
+            if _is_execution_phase_model(model, self.cfg) or (ml == "inherit" and self.in_exec_phase):
+                return _l3_planner_deny(self.cfg, self.caller_label or model)
         blocked_patterns = list(self.cfg.get("blocked_model_patterns") or [])
         if self.cfg.get("enforce_google_only", True):
             hit = _find_blocked_vendor(model, blocked_patterns)
@@ -1515,7 +1631,12 @@ class _WorkflowAstAuditor(ast.NodeVisitor):
         return None
 
 
-def _check_run_workflow(args: dict[str, Any], cfg: dict[str, Any], repo: Path | None = None) -> tuple[str, str] | None:
+def _check_run_workflow(
+    args: dict[str, Any],
+    cfg: dict[str, Any],
+    repo: Path | None = None,
+    payload: dict[str, Any] | None = None,
+) -> tuple[str, str] | None:
     script_src = str(args.get("Script") or args.get("script") or "")
     if not script_src:
         sp = str(args.get("ScriptPath") or args.get("scriptPath") or "").strip()
@@ -1530,7 +1651,13 @@ def _check_run_workflow(args: dict[str, Any], cfg: dict[str, Any], repo: Path | 
                     script_src = ""
     if not script_src:
         return None
-    return _WorkflowAstAuditor(script_src, cfg=cfg, repo=repo).audit()
+    caller_model, plan_phase, hook_file, hook_state = _resolve_caller_exec_context(payload, repo)
+    in_exec = _is_execution_phase_context(caller_model, plan_phase, cfg)
+    caller_lbl = caller_model or ("execution-phase" if in_exec else "")
+    hit = _WorkflowAstAuditor(script_src, cfg=cfg, repo=repo, in_exec_phase=in_exec, caller_label=caller_lbl).audit()
+    if hit and hit[1] == "DENY:l3_qa_planner_turn_only":
+        _mark_pending_l3_handoff(hook_file, hook_state)
+    return hit
 
 
 def main() -> None:
@@ -1580,7 +1707,7 @@ def main() -> None:
         elif name == "swarm":
             hit = _check_swarm(args, cfg, payload=payload, repo=repo)
         elif name == "run_workflow":
-            hit = _check_run_workflow(args, cfg, repo=repo)
+            hit = _check_run_workflow(args, cfg, repo=repo, payload=payload)
 
         if hit:
             _deny(hit[0], payload=payload, repo=repo, rule_sig=hit[1])

@@ -64,6 +64,9 @@ DEFAULT_DELEGATION_CONFIG: dict[str, Any] = {
     "prefer_cheap_models": True,
     "enforce_google_only": True,
     "ban_pro_xhigh_alias": True,
+    "l3_qa_require_planner_turn": True,
+    "l3_planner_model": "gemini-4-neon-high",
+    "execution_phase_model_patterns": ["hydrogen"],
     "exempt_subagent_types": ["image-generator"],
     "model_tiers": {
         "trivial": "flash_lite",

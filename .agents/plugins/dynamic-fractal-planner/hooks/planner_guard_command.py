@@ -760,6 +760,12 @@ def check_pre_push_flight(
 
     # 1. Turn build/verify state (applies BOTH with .git and in gitless AI Studio containers)
     if same_ws:
+        if hook_state.get("pending_l3_planner_handoff"):
+            record_telemetry("guarded_push_blocked", {"why": "pending_l3_planner_handoff"})
+            return (
+                "deny",
+                "PRE-PUSH BLOCKED|Pending [L3] / Cold-Ctx QA audit blocked in Execution phase (`pending_l3_planner_handoff=True`) -> hand back to Planning turn (`gemini-4-neon-high`) before running QA or shipping.",
+            )
         if hook_state.get("code_files_edited") and (hook_state.get("last_build_failed") or hook_state.get("needs_build")):
             record_telemetry("guarded_push_blocked", {"why": "needs_build_or_failed"})
             return (

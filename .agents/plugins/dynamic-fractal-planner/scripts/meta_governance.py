@@ -107,6 +107,7 @@ GUARD_RULE_TIERS: dict[str, str] = {
     "workflow_unbounded_parallel": "T1",
     "flat_cubicle_no_nest": "T1",
     "use_wave_workflow": "T1",
+    "l3_qa_planner_turn_only": "T1",
     "blast_radius_guard": "T2",
     "read_budget_guard": "T2",
     "polling_guard": "T2",

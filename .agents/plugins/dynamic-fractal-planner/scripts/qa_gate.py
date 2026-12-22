@@ -754,7 +754,7 @@ def format_verify_receipt_lines(receipt: dict[str, Any] | None) -> list[str]:
         head += f"|summary={summary[:100]}"
     return [
         head,
-        f"FORBIDDEN: Destroyer `pro` [L3] cubicles MUST NOT re-run heavy test/build suites already verified in VERIFY_RECEIPT ({cmds_desc}). "
+        f"FORBIDDEN: Destroyer `inherit` [L3] cubicles (Planning turn `gemini-4-neon-high`) MUST NOT re-run heavy test/build suites already verified in VERIFY_RECEIPT ({cmds_desc}). "
         "Focus strictly on targeted semantic/adversarial code inspection, edge/race analysis, & frozen contract checks.",
     ]
 
@@ -856,6 +856,10 @@ def build_cold_context_qa_prompt(
         "coordinator spawns a fresh `flash` Fixer subagent (`qa fix-prompt`) -> coordinator spawns a NEW fresh "
         f"Cold-Context Destroyer round (`round_num + 1`) until `CRIT == 0 && HIGH == 0` (up to `max_rounds={m_rounds}`). "
         "Zero inline coordinator edits."
+    )
+    lines.append(
+        "PLANNER_TURN_ONLY: [L3] / Cold-Ctx QA Destroyer MUST run from Planning turn (`gemini-4-neon-high`, `model='inherit'`); "
+        "if in Execution phase (`hydrogen-high`), STOP & hand back via `enter_plan_mode` BEFORE running QA or shipping."
     )
     return {
         "isolated": True,
@@ -1005,7 +1009,7 @@ def emit_converging_qa_workflow(
 
     if not sharded:
         script = f'''#!/usr/bin/env python3
-"""Auto-generated Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`)."""
+"""Auto-generated Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`; PLANNER_TURN_ONLY: `gemini-4-neon-high`, !Execution `hydrogen-high`)."""
 import json, os, pathlib, subprocess, sys, tempfile
 
 REPO_ROOT = {json.dumps(str(repo))}
@@ -1205,7 +1209,7 @@ _QA_SUMMARY
 '''
     else:
         script = f'''#!/usr/bin/env python3
-"""Auto-generated Sharded Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`, `max_shards={m_shards}`)."""
+"""Auto-generated Sharded Converging Adversarial QA Loop `run_workflow` script (`max_rounds={m_rounds}`, `max_shards={m_shards}`; PLANNER_TURN_ONLY: `gemini-4-neon-high`, !Execution `hydrogen-high`)."""
 import json, os, pathlib, subprocess, sys, tempfile
 
 REPO_ROOT = {json.dumps(str(repo))}

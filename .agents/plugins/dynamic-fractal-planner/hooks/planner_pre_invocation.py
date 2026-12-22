@@ -273,6 +273,8 @@ def _run_pre_invocation_inner(t0: float) -> None:
             "model_classify_prompted": "",
             "native_plan_turn_sig": "",
             "native_plan_active_ts": 0.0,
+            "plan_phase": "planning",
+            "pending_l3_planner_handoff": False,
             "recon": prev_recon,
             "recon_injected": False,
             "lens_injected": False,
@@ -313,6 +315,12 @@ def _run_pre_invocation_inner(t0: float) -> None:
 
     hook_state["model_name"] = model_name
     hook_state["resolved_mode"] = mode
+    ml_cur = (model_name or "").strip().lower()
+    if last_input.lstrip().lower().startswith("[plan review]") or ("neon" in ml_cur and "hydrogen" not in ml_cur):
+        hook_state["plan_phase"] = "planning"
+        hook_state["pending_l3_planner_handoff"] = False
+    elif "hydrogen" in ml_cur:
+        hook_state["plan_phase"] = "execution"
 
     inject_lines: list[str] = []
     tier = int(triage.get("tier") or 0)
@@ -683,7 +691,7 @@ def _run_pre_invocation_inner(t0: float) -> None:
         and tier >= 2
     ):
         qa_line = (
-            f"[QA_GATE|COLD_CTX] 1-bug=1-test-first + isolated Destroyer gate (`plan_tool.py qa {{prompt|verify-contracts|gate}}`): "
+            f"[QA_GATE|COLD_CTX] 1-bug=1-test + Destroyer(L3->planner_turn,!hydrogen-high; `qa {{prompt|gate}}`): "
             f"CRIT={int(qa_cfg.get('max_critical', 0))},HIGH={int(qa_cfg.get('max_high', 0))},"
             f"GEOM={int(qa_cfg.get('max_geom', 0))},EXIT={int(qa_cfg.get('max_exit_crash_new', 0))},"
             f"P95<={float(qa_cfg.get('max_frame_p95_ms', 12.0)):.0f}ms."

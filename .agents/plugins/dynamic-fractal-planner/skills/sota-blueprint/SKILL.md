@@ -12,8 +12,8 @@ description: >-
 > STYLE|lossless symbolic telegraphic EN ONLY (`!articles/copulas/filler`, ops `-> | && || ! w/ w/o`).
 > CLI|`python3 -B ~/.gemini/config/plugins/dynamic-fractal-planner/scripts/plan_tool.py blueprint <cmd>`
 
-<!--AUTO:START:sota-blueprint-domains:sha256=c096b0a88af8-->
-AUTO_SSOT|plugin=v2.30.1|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-ops,security,software,ux-product|formats=mini,compact,full|ssot=scripts/domains.json
+<!--AUTO:START:sota-blueprint-domains:sha256=0da58c4c406a-->
+AUTO_SSOT|plugin=v2.30.3|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-ops,security,software,ux-product|formats=mini,compact,full|ssot=scripts/domains.json
 <!--AUTO:END:sota-blueprint-domains-->
 
 ## Tiered Blueprint Formats (Right-Sized Ceremony & Token-Diet)
@@ -25,7 +25,7 @@ AUTO_SSOT|plugin=v2.30.1|blueprint_domains=ai-ml,biz-org,data-bi,dsp-hw,infra-op
 ## Recursive Google-Only Subagent Rules
 - **Adaptive Cubicle Pace (`pace=turbo|eco|normal`):** Default `turbo` runs parallel isolated subagent cubicles (strictly right-sized by blueprint format — `0` subagents for `mini`); `eco` uses parallel cubicles only when net-token-saving; `normal` uses standard adaptive routing. `SessionStart` performs zero-quota bidirectional `global<->embedded` auto-sync.
 - Keep main chat as **Thin Coordinator** (`<=20L` symbolic EN replies from subagents; `!fork`, `!cmd-echo`).
-- Enforce Google-only complexity routing: `L0:flash_lite` (grep/lookup) | `L1-2:flash` (STORM scouts, OSS curation, compact red-team) | `L3:pro` (`[L3]`, `full`/`1-way` blind morphogenesis solvers & cold-ctx Red-Team).
+- Enforce Google-only complexity routing: `L0:flash_lite` (grep/lookup) | `L1-2:flash` (STORM scouts, OSS curation, compact red-team) | `L3:inherit` (`[L3]`, `full`/`1-way` blind morphogenesis solvers & cold-ctx Red-Team — MUST run from Planning turn `gemini-4-neon-high`, `!hydrogen-high` in Exec).
 - Leaf scouts MAY spawn bounded nested `flash_lite`/`flash` leaf lookups (`max depth=2`), returning distilled findings + `url`/`path:line` only.
 
 ## 6-Stage SOTA Blueprint Pipeline

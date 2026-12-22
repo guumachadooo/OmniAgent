@@ -170,7 +170,11 @@ def _run_post_tool_inner(is_pre: bool) -> None:
                 record_telemetry("model_mode_auto_pin", {"model": normalize_model_key(raw_model), "tool": name})
         hook_state["native_plan_turn_sig"] = str(hook_state.get("turn_sig") or "")
         hook_state["native_plan_active_ts"] = now
-        if name == "exit_plan_mode":
+        if name == "enter_plan_mode":
+            hook_state["plan_phase"] = "planning"
+            hook_state["pending_l3_planner_handoff"] = False
+        elif name == "exit_plan_mode":
+            hook_state["plan_phase"] = "execution"
             plan_text = str(args.get("plan") or "").strip()
             if plan_text:
                 from complexity_triage import analyze_plan_text, merge_plan_triage  # noqa: E402

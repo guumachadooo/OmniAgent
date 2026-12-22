@@ -10,8 +10,8 @@ description: >-
 
 Scripts (`~/.gemini/config/plugins/dynamic-fractal-planner/scripts/`): `plan_tool.py` | `coherence_engine.py` | `meta_governance.py` | `fitness_ratchet.py` | `blueprint_engine.py` | `wave_scheduler.py` | `verify_universal.py` | `log_digest.py` | `repo_map.py`
 
-<!--AUTO:START:dfp-cli-domains:sha256=ad3b846c636a-->
-AUTO_SSOT|plugin=v2.30.1|triage_domains=agent-infra,api-backend,build-ci,core-logic,plugin-self,runtime-infra,tests-qa,ui-frontend|verify_checks=25
+<!--AUTO:START:dfp-cli-domains:sha256=72f6771129fc-->
+AUTO_SSOT|plugin=v2.30.3|triage_domains=agent-infra,api-backend,build-ci,core-logic,plugin-self,runtime-infra,tests-qa,ui-frontend|verify_checks=25
 AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module|expand-step|start|done|req-verify|pause|status|next|audit|finish|handoff|recon|undo-turn|stats|diagnostics|model-mode|evolve|learn|live-diag|blueprint|wave|qa|coherence|token-audit|closeout|host-classify|preflight|postflight|shims|map|read|exec|jail|host-boot|host-status|host-audit`
 <!--AUTO:END:dfp-cli-domains-->
 
@@ -44,8 +44,8 @@ AUTO_CLI|`plan_tool.py`: `triage|bootstrap|migrate|docs-migrated|init|add-module
 - **Complexity-Tiered Google-Only Models (`!Claude/!OpenAI/!ChatGPT/!o1-o4`, `!hydrogen-xhigh -> gemini-4-neon-medium`, guarded by `hooks/planner_guard_delegation.py`):**
   - `L0 (trivial)` -> `flash_lite` / `gemini-*-low` (1-shot grep, file lists, trivial lookups, nested sub-subagents)
   - `L1-L2 (routine)` -> `flash` / `gemini-*-medium` (`gemini-4-hydrogen-medium` on `swarm` non-complex slices w/ `allow_medium_tier:true`; audits, multi-file impl, unit tests, static verify)
-  - `L3 (complex)` -> `pro` (arch, DSP/physics, concurrency/races, SOTA preflight; tag `[L3]` on `research`)
+  - `L3 (complex)` -> `inherit` (`[L3]`, arch, DSP/physics, concurrency/races, SOTA preflight; MUST run from Planning turn `gemini-4-neon-high` — hand back via `enter_plan_mode` pre-audit/pre-ship, `!hydrogen-high` in Exec; `!Model="pro"->xhigh`, use `gemini-4-neon-medium` in `/swarm`)
   - Exempt: `image-generator`; explicit `Model` required (`!omit`, `!unannotated inherit`).
 
 ## Adversarial QA (Converging Loop)
-- On `adversarial_qa.enabled:true`, prefer `plan_tool.py qa emit-loop --out <path> [--verify-cmd <cmd> ...] [--final-cmd <cmd> ...] [--max-rounds 3]` -> execute via `run_workflow` completely off-coordinator (Phase 1 `Verify Runner`/`Verify Fixer` `flash` max 2 repairs -> Phase 2 `r=1..max_rounds` `Destroyer[pro L3]` via `qa prompt` -> break on `PASS&&CRIT==0&&HIGH==0`, else `qa fix-prompt` -> `Fixer[flash]` -> `Verify Runner` max 1 repair -> Phase 3 `Final Verify Gate` `flash` 1 fixer+retry -> `QA_LOOP_DONE|...`); or drive `qa prompt --round` / `qa fix-prompt` directly (`CRIT==0 && HIGH==0`, 0 inline coordinator fixes, 1-bug=1-test contracts + `qa gate`).
+- On `adversarial_qa.enabled:true`, `[L3]` / Cold-Ctx QA MUST hand back to Planning turn (`gemini-4-neon-high`) BEFORE running QA or shipping (`!hydrogen-high` in Exec -> `DENY|l3_qa_planner_turn_only`): run `plan_tool.py qa emit-loop --out <path> [--verify-cmd <cmd> ...] [--final-cmd <cmd> ...] [--max-rounds 3]` via `run_workflow` off-coordinator (Phase 1 `Verify Runner`/`Verify Fixer` `flash` -> Phase 2 `Destroyer[inherit L3]` via `qa prompt` -> `qa fix-prompt` -> `Fixer[flash]` -> Phase 3 `Final Verify Gate` `flash` -> `QA_LOOP_DONE|...`); or drive `qa prompt --round` / `qa fix-prompt` directly (`CRIT==0 && HIGH==0`, 0 inline fixes, 1-bug=1-test + `qa gate`).
